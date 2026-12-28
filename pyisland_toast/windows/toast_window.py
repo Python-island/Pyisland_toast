@@ -5,8 +5,17 @@ from __future__ import annotations
 import json
 import math
 import os
+import sys
 
-from PySide6.QtCore import QTimer, QUrl, Qt
+from PySide6.QtCore import (
+    QPoint,
+    QPropertyAnimation,
+    QEasingCurve,
+    QTimer,
+    QUrl,
+    Qt,
+    Signal,
+)
 from PySide6.QtGui import QGuiApplication, QScreen
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
@@ -21,9 +30,22 @@ INITIAL_HEIGHT = 90
 MAX_WINDOW_WIDTH = 600
 SCREEN_SIDE_MARGIN = 12
 
+# 前端迟迟不上报尺寸时的兜底显示时间，避免窗口一直不出现。
+SHOW_FALLBACK_MS = 1200
+# 离场动画没有回调时的强制关闭时间。
+DISMISS_SAFETY_MS = 1500
+# sticky 通知不做自动关闭，但仍保留一个最终兜底，防止坏窗口永久残留。
+STICKY_SAFETY_MS = 5 * 60 * 1000
+MOVE_ANIMATION_MS = 180
+
 
 class ToastWindow(QWidget):
     """单条通知对应一个顶层窗口，窗口尺寸由 Vue 内容上报后调整。"""
+
+    #: 窗口已经关闭（动画结束、兜底关闭都会触发，只触发一次）。
+    closed = Signal()
+    #: 内容尺寸被应用后的通知，参数为新的窗口宽高。
+    contentResized = Signal(int, int)
 
     def __init__(
         self,
@@ -44,9 +66,16 @@ class ToastWindow(QWidget):
         self._top_margin = TOP_MARGIN
         self._dev = self._resolve_dev(dev)
         self._debug_bounds = debug_bounds
+
         self._ready = False
+        self._has_size = False
         self._closing = False
+        self._closed_emitted = False
         self._pending_payload: str | None = None
+        self._pending_show = False
+        self._pinned_screen: QScreen | None = None
+        self._stack_offset = 0
+        self._move_animation: QPropertyAnimation | None = None
 
         self.setObjectName("ToastIslandWindow")
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
@@ -66,11 +95,15 @@ class ToastWindow(QWidget):
 
         self._dismiss_timer = QTimer(self)
         self._dismiss_timer.setSingleShot(True)
-        self._dismiss_timer.timeout.connect(self._request_dismiss)
+        self._dismiss_timer.timeout.connect(self.request_dismiss)
 
         self._safety_timer = QTimer(self)
         self._safety_timer.setSingleShot(True)
         self._safety_timer.timeout.connect(self.close)
+
+        self._show_fallback_timer = QTimer(self)
+        self._show_fallback_timer.setSingleShot(True)
+        self._show_fallback_timer.timeout.connect(self._show_window)
 
         self.view = None
         self.channel = None
@@ -133,7 +166,7 @@ class ToastWindow(QWidget):
                 f"[warn] 前端构建产物不存在：{index_file}\n"
                 "请先在 frontend 目录执行 npm install && npm run build，"
                 "或使用 uv run python -m pyisland_toast --dev。",
-                file=__import__("sys").stderr,
+                file=sys.stderr,
             )
 
         url = QUrl.fromLocalFile(str(index_file))
@@ -141,49 +174,152 @@ class ToastWindow(QWidget):
             url.setQuery("debugBounds=1")
         self.view.setUrl(url)
 
+    # ---- 屏幕与位置 ----
+
     def current_screen(self) -> QScreen | None:
+        """返回窗口所在屏幕：优先使用被固定的屏幕，否则按策略选择。"""
+        screen = self._pinned_screen
+        if screen is not None:
+            try:
+                app = QGuiApplication.instance()
+                if app is not None and screen in app.screens():
+                    return screen
+            except RuntimeError:
+                # 屏幕被拔掉后 C++ 对象可能已经销毁，降级为按策略选择。
+                pass
+            self._pinned_screen = None
         return choose_screen(self._screen_mode)
 
+    def set_screen(self, screen: QScreen | None) -> None:
+        """固定窗口所在屏幕；传 ``None`` 恢复按策略选择。"""
+        self._pinned_screen = screen
+        self.reposition()
+
+    def set_stack_offset(self, offset: int, animate: bool = False) -> None:
+        """设置相对屏幕顶部的堆叠偏移，由 ``ToastManager`` 传入。"""
+        offset = max(0, int(offset))
+        if offset == self._stack_offset:
+            return
+        self._stack_offset = offset
+        self._apply_position(animate=animate)
+
     def reposition(self) -> None:
+        """立即按当前屏幕和堆叠偏移重新定位。"""
+        self._apply_position(animate=False)
+
+    def _target_pos(self) -> QPoint | None:
         screen = self.current_screen()
         if screen is None:
-            return
-
+            return None
         rect = top_center_rect(
             screen,
             self.width(),
             self.height(),
-            self._top_margin,
+            self._top_margin + self._stack_offset,
         )
-        self.setGeometry(rect)
+        return rect.topLeft()
+
+    def _apply_position(self, animate: bool) -> None:
+        pos = self._target_pos()
+        if pos is None:
+            return
+
+        if animate and self.isVisible():
+            self._animate_to(pos)
+            return
+
+        self._stop_move_animation()
+        self.move(pos)
+
+    def _animate_to(self, pos: QPoint) -> None:
+        self._stop_move_animation()
+        animation = QPropertyAnimation(self, b"pos", self)
+        animation.setDuration(MOVE_ANIMATION_MS)
+        animation.setEasingCurve(QEasingCurve.Type.OutCubic)
+        animation.setStartValue(self.pos())
+        animation.setEndValue(pos)
+        self._move_animation = animation
+        animation.start()
+
+    def _stop_move_animation(self) -> None:
+        animation = self._move_animation
+        if animation is not None:
+            animation.stop()
+            self._move_animation = None
+
+    # ---- 展示与关闭 ----
 
     def present(self, payload: dict, duration_ms: int | None = None) -> None:
-        """展示或更新一条通知。M1 每个窗口只承载一条通知。"""
+        """展示或更新一条通知。每个窗口只承载一条通知。"""
         self._closing = False
         data = dict(payload)
         if duration_ms is not None:
             data["duration"] = duration_ms
 
+        sticky = bool(data.get("sticky", False))
         duration = max(1500, int(data.get("duration", 8000)))
         serialized = json.dumps(data, ensure_ascii=False)
-
-        self.show()
-        self.reposition()
-        self.raise_()
 
         if self._ready:
             self.bridge.presentRequested.emit(serialized)
         else:
             self._pending_payload = serialized
 
-        self._dismiss_timer.start(duration)
-        # 前端动画或 QWebChannel 异常时，保证进程中的演示窗口最终能退出。
-        self._safety_timer.start(duration + 3000)
+        if self._has_size:
+            self._show_window()
+        else:
+            # 前端还没上报过真实尺寸：先不显示，避免出现错误尺寸的方块。
+            self._pending_show = True
+            self._show_fallback_timer.start(SHOW_FALLBACK_MS)
+
+        if sticky:
+            self._dismiss_timer.stop()
+            self._safety_timer.start(STICKY_SAFETY_MS)
+        else:
+            self._dismiss_timer.start(duration)
+            # 前端动画或 QWebChannel 异常时，保证窗口最终能退出。
+            self._safety_timer.start(duration + 3000)
+
+    def request_dismiss(self) -> None:
+        """播放离场动画后关闭；前端不可用时直接关闭。"""
+        if self._closing:
+            return
+        self._closing = True
+        self._dismiss_timer.stop()
+        self._show_fallback_timer.stop()
+
+        if not self._ready or not self.isVisible():
+            self.close()
+            return
+
+        self._safety_timer.start(DISMISS_SAFETY_MS)
+        self.bridge.dismissRequested.emit()
+
+    def _show_window(self) -> None:
+        self._pending_show = False
+        self._show_fallback_timer.stop()
+        if not self.isVisible():
+            self.show()
+        self._apply_position(animate=False)
+        self.raise_()
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         super().showEvent(event)
-        self.reposition()
+        self._apply_position(animate=False)
         apply_no_activate(int(self.winId()))
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        super().closeEvent(event)
+        self._dismiss_timer.stop()
+        self._safety_timer.stop()
+        self._show_fallback_timer.stop()
+        self._stop_move_animation()
+
+        if not self._closed_emitted:
+            self._closed_emitted = True
+            self.closed.emit()
+
+    # ---- 桥接回调 ----
 
     def _on_frontend_ready(self) -> None:
         self._ready = True
@@ -215,30 +351,39 @@ class ToastWindow(QWidget):
         if new_width < 80 or new_height < 40:
             return
 
-        if abs(self.width() - new_width) <= 1 and abs(self.height() - new_height) <= 1:
-            return
+        changed = not (
+            abs(self.width() - new_width) <= 1
+            and abs(self.height() - new_height) <= 1
+        )
+        if changed:
+            self.setFixedSize(new_width, new_height)
 
-        self.setFixedSize(new_width, new_height)
-        self.reposition()
+        self._has_size = True
+        self._apply_position(animate=False)
 
-    def _request_dismiss(self) -> None:
-        if self._closing:
-            return
-        self._closing = True
-        self.bridge.dismissRequested.emit()
+        if changed:
+            self.contentResized.emit(new_width, new_height)
+
+        if self._pending_show or not self.isVisible():
+            self._show_window()
 
     def _on_user_close(self) -> None:
         self._closing = True
         self._dismiss_timer.stop()
+        # 用户点击关闭后由前端播放离场动画；动画没有回调时强制关闭。
+        self._safety_timer.start(DISMISS_SAFETY_MS)
 
     def _on_close_finished(self) -> None:
         self._dismiss_timer.stop()
         self._safety_timer.stop()
         self.close()
 
+    # ---- 屏幕变化 ----
+
     def _attach_screen(self, screen: QScreen) -> None:
-        screen.geometryChanged.connect(self.reposition)
-        screen.availableGeometryChanged.connect(self.reposition)
+        # 用 lambda 包一层，避免 Qt 把 QRect 当成 reposition 的参数传入。
+        screen.geometryChanged.connect(lambda _rect: self.reposition())
+        screen.availableGeometryChanged.connect(lambda _rect: self.reposition())
 
     def _connect_screen_signals(self) -> None:
         app = QGuiApplication.instance()

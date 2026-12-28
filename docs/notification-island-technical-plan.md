@@ -6,7 +6,7 @@
 
 更新日期：2026-12-28
 
-> 当前进度：M0 顶部窗口骨架和 M1 Vue 自适应卡片已完成，首个重构提交为 `87c03c1`；开发过程见 [`development-log.md`](./development-log.md)。
+> 当前进度：M0 顶部窗口骨架、M1 Vue 自适应卡片和 M2 通知服务/队列/多窗口堆叠已完成；M0/M1 首个重构提交为 `87c03c1`；开发过程见 [`development-log.md`](./development-log.md)。
 
 ---
 
@@ -176,17 +176,26 @@ Pyisland_toast/
       └─ style.css
 ```
 
-M2 起按需要新增，而不是一次性创建空模块：
+M2 已落地的模块：
 
 ```text
 pyisland_toast/
 ├─ notifications/
-│  ├─ models.py
-│  ├─ winrt_source.py
-│  ├─ notification_service.py
-│  └─ dedupe.py
-├─ windows/
-│  └─ toast_manager.py
+│  ├─ __init__.py
+│  ├─ models.py          # AppInfo / NotificationItem / key / payload
+│  ├─ dedupe.py          # diff_snapshots / NotificationTracker
+│  ├─ source.py          # NotificationSource 协议与权限状态常量
+│  ├─ winrt_source.py    # WinRTNotificationSource
+│  ├─ fake_source.py     # FakeNotificationSource
+│  └─ poller.py          # NotificationPollThread（QThread + asyncio）
+└─ windows/
+   └─ toast_manager.py   # 队列、堆叠、关闭补位
+```
+
+M3 起按需要新增，而不是一次性创建空模块：
+
+```text
+pyisland_toast/
 ├─ config.py
 ├─ logging_setup.py
 └─ tray.py
@@ -740,7 +749,7 @@ Windows 后台任务 + Python COM 服务器的打包和注册复杂度较高，�
 - 关闭按钮可点击；当前未开启整窗鼠标穿透。
 - 注意：卡片外围阴影 padding 仍会参与原生窗口命中，M2 通过单通知窗口和小 padding 降低影响。
 
-### M2：WinRT 通知服务、队列与多窗口堆叠（当前阶段）
+### M2：WinRT 通知服务、队列与多窗口堆叠（已完成）
 
 目标：从单条 Demo 变成可连续显示真实通知的管理器。
 
@@ -770,6 +779,14 @@ Windows 后台任务 + Python COM 服务器的打包和注册复杂度较高，�
 - 同一通知不会因轮询重复弹出。
 - 连续多条通知不会重叠，关闭一条后其余窗口能平滑补位。
 - 拒绝或撤销权限时有明确日志和后续托盘提示入口。
+
+实际验收：
+
+- `tests/` 下 69 项 `unittest` 全部通过，覆盖模型、去重、WinRT 解析、假源、轮询线程和 ToastManager。
+- 真实源只读验证：权限 `ALLOWED`，10 条通知全部解析成功、0 条跳过，部分应用读到图标，其余使用默认图标。
+- 真实源 + 轮询线程无界面验证：1 秒间隔拿到 4 次快照，线程可干净停止。
+- 假源全链路（真实 WebEngine 窗口）：基线不弹历史通知，3 条显示 + 2 条排队，关闭后补位并全部自动消失。
+- 真实通知弹横幅的端到端尚未在真机验证；权限撤销后轮询会停止，需要重启进程，恢复入口留给 M3 托盘。
 
 ### M3：托盘、设置和系统操作
 
@@ -831,16 +848,24 @@ git branch backup/before-rewrite 9e61fcd
 
 ---
 
-## 15. 当前提交与 M2 起步顺序
+## 15. 当前提交与 M3 起步顺序
 
-M0/M1 已在提交 `87c03c1` 中完成并推送到 `origin/main`。M2 不建议直接把 WinRT 轮询、队列、动画和多窗口全部写进 `app.py`，按下面顺序推进：
+M0/M1 在提交 `87c03c1` 中完成，文档更新在 `a70c8e8`，两者都已推送到 `origin/main`。
 
-1. 先写 `notifications/models.py` 和纯函数去重逻辑，用假数据验证首次基线、新增、重复快照和删除后重建。
-2. 再把诊断脚本迁移为 `WinRTNotificationSource`，在独立线程/事件循环中输出模型或 Qt Signal。
-3. 用 `FakeNotificationSource` 接入 `ToastManager`，先验证多条排队、关闭补位和窗口位置。
-4. 最后把真实 Source 与 Manager 连接，避免权限、WinRT 线程、QWebChannel 和多窗口动画同时出问题。
+M2 已按下面顺序完成，每一步都能单独验证：
 
-M2 完成后再进入托盘、配置、删除语义和打包，能继续保持每个阶段可单独验证。
+1. `notifications/models.py` + `notifications/dedupe.py` 纯函数，用假数据验证首次基线、新增、重复快照和删除后重建。
+2. 诊断脚本迁移为 `WinRTNotificationSource`，并新增 `NotificationPollThread` 在独立线程/事件循环中输出 Qt Signal。
+3. `FakeNotificationSource` 接入 `ToastManager`，验证多条排队、关闭补位和窗口位置。
+4. `app.py` 用 `--source` 把真实 Source 与 Manager 连接，权限、WinRT 线程、QWebChannel 和多窗口动画分层验证。
+
+M3 建议顺序：
+
+1. 最小托盘：暂停/恢复监听、权限状态、打开通知设置、退出并清理轮询线程与 WebEngine 进程。
+2. 本地 JSON 配置：屏幕来源、最大数量、免打扰、隐私模式、忽略应用。
+3. 明确“仅隐藏”和“删除系统通知”两个动作，并补 `user_action(notification_id, action_id)` 桥接接口。
+4. 前端拆分 `NotificationCard.vue`、`useCardSize.js`、`theme.css`，并显示时间戳。
+5. 覆盖 12.3 的真机矩阵。
 
 ---
 

@@ -1,16 +1,26 @@
 """Pyisland Toast 启动入口。
 
-M1 阶段使用内置示例通知验证 Vue 卡片、QWebChannel、尺寸上报和关闭动画。
+M2 阶段支持三种通知来源：
+
+- ``winrt``：读取 Windows 通知中心的真实 Toast（默认）。
+- ``fake``：内存假源，用于在没有真实通知时验证排队、堆叠和补位。
+- ``demo``：M1 的单条示例通知。
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
+from datetime import datetime
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
+from .notifications.fake_source import FakeNotificationSource
+from .notifications.models import AppInfo, NotificationItem
+from .notifications.poller import NotificationPollThread
+from .notifications.winrt_source import WinRTNotificationSource
+from .windows.toast_manager import ToastManager
 from .windows.toast_window import ToastWindow
 
 DEMO_PAYLOAD = {
@@ -19,9 +29,42 @@ DEMO_PAYLOAD = {
     "body": "窗口宽度会根据标题和正文自动收缩或换行，点击右上角按钮可播放离场动画。",
 }
 
+FAKE_SAMPLES = (
+    ("Pyisland Toast", "M2 队列与堆叠", "连续多条通知会依次排在顶部，关闭一条后其余窗口上移。"),
+    ("微信", "张三", "晚上一起吃饭吗？"),
+    ("邮件", "周报提醒", "本周周报还没有提交，请尽快完成。"),
+    (
+        "系统",
+        "存储空间不足",
+        "系统盘剩余空间不足 10%，建议清理临时文件或迁移大文件到其他磁盘。",
+    ),
+    ("下载", "任务完成", "pyisland_toast.zip"),
+)
+FAKE_DURATION_MS = 4000
+FAKE_FIRST_DELAY_MS = 1200
+FAKE_INTERVAL_MS = 700
+
+
+def configure_console() -> None:
+    """尽量避免中文输出在 GBK 控制台上编码失败。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001 - 控制台编码只是增强
+            pass
+
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Pyisland Toast")
+    parser.add_argument(
+        "--source",
+        choices=("winrt", "fake", "demo"),
+        default="winrt",
+        help="通知来源：winrt 读取系统通知，fake 使用内存假源，demo 显示单条示例。",
+    )
     parser.add_argument(
         "--screen",
         choices=("cursor", "primary"),
@@ -32,7 +75,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--duration",
         type=float,
         default=12.0,
-        help="示例通知自动关闭时间，单位秒，默认 12 秒。",
+        help="demo 模式示例通知自动关闭时间，单位秒，默认 12 秒。",
     )
     parser.add_argument(
         "--dev",
@@ -45,19 +88,68 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="在页面边缘显示调试边框，用于观察实际窗口尺寸。",
     )
     parser.add_argument(
+        "--interval",
+        type=float,
+        default=2.0,
+        help="winrt/fake 模式的轮询间隔，单位秒，默认 2 秒。",
+    )
+    parser.add_argument(
+        "--max-visible",
+        type=int,
+        default=3,
+        help="同时显示的最大通知条数，其余进入队列，默认 3。",
+    )
+    parser.add_argument(
+        "--no-request-access",
+        action="store_true",
+        help="只查询通知权限，不主动弹出系统授权框。",
+    )
+    parser.add_argument(
+        "--fake-count",
+        type=int,
+        default=5,
+        help="fake 模式依次推送的通知条数，默认 5。",
+    )
+    parser.add_argument(
         "--check",
         action="store_true",
-        help="自动化检查模式：打印尺寸和屏幕信息，6 秒后退出。",
+        help="自动化检查模式：打印关键事件后自动退出。",
+    )
+    parser.add_argument(
+        "--check-seconds",
+        type=float,
+        default=6.0,
+        help="检查模式运行多少秒后退出，默认 6 秒。",
     )
     return parser.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
+def build_fake_item(index: int) -> NotificationItem:
+    app_name, title, body = FAKE_SAMPLES[index % len(FAKE_SAMPLES)]
+    return NotificationItem(
+        native_id=1000 + index,
+        creation_time=datetime.now().astimezone().isoformat(timespec="seconds"),
+        app=AppInfo(app_id=f"fake.{index % len(FAKE_SAMPLES)}", name=app_name),
+        title=title,
+        body=body,
+        duration_ms=FAKE_DURATION_MS,
+    )
 
-    qt_argv = sys.argv if argv is None else [sys.argv[0], *argv]
-    app = QApplication(qt_argv)
-    app.setApplicationName("Pyisland Toast")
+
+def schedule_fake_notifications(source: FakeNotificationSource, count: int) -> None:
+    """演示用：每隔一小段时间往假源里塞一条通知。"""
+
+    def push_next(index: int) -> None:
+        if index >= count:
+            return
+        source.push(build_fake_item(index))
+        QTimer.singleShot(FAKE_INTERVAL_MS, lambda: push_next(index + 1))
+
+    QTimer.singleShot(FAKE_FIRST_DELAY_MS, lambda: push_next(0))
+
+
+def run_demo(app: QApplication, args: argparse.Namespace) -> int:
+    """M1 行为：单个窗口展示一条内置示例通知。"""
     app.setQuitOnLastWindowClosed(True)
 
     window = ToastWindow(
@@ -89,9 +181,88 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     if args.check:
-        QTimer.singleShot(6000, app.quit)
+        QTimer.singleShot(int(args.check_seconds * 1000), app.quit)
 
     return app.exec()
+
+
+def run_live(app: QApplication, args: argparse.Namespace) -> int:
+    """M2 行为：轮询通知源，由 ToastManager 负责排队、堆叠和补位。"""
+    # 通知窗口关闭不代表应用退出，否则最后一条横幅消失时进程就结束了。
+    app.setQuitOnLastWindowClosed(False)
+
+    def create_window() -> ToastWindow:
+        return ToastWindow(
+            screen_mode=args.screen,
+            dev=args.dev,
+            debug_bounds=args.debug_bounds,
+        )
+
+    manager = ToastManager(
+        create_window,
+        max_visible=args.max_visible,
+        screen_mode=args.screen,
+    )
+
+    if args.source == "fake":
+        source: FakeNotificationSource | WinRTNotificationSource = (
+            FakeNotificationSource()
+        )
+        schedule_fake_notifications(source, max(0, args.fake_count))
+    else:
+        source = WinRTNotificationSource()
+
+    poller = NotificationPollThread(
+        source,
+        interval=args.interval,
+        request_access=not args.no_request_access,
+    )
+    poller.snapshotReady.connect(manager.handle_snapshot)
+    poller.accessChanged.connect(lambda status: print(f"[notify] 权限状态：{status}"))
+    poller.failed.connect(
+        lambda message: print(f"[notify] {message}", file=sys.stderr)
+    )
+
+    if args.check:
+        manager.baselineEstablished.connect(
+            lambda count: print(f"baseline={count}")
+        )
+        manager.shown.connect(
+            lambda key: print(
+                f"shown={key} visible={manager.visible_count} "
+                f"queued={manager.queued_count}"
+            )
+        )
+        manager.queued.connect(
+            lambda key: print(f"queued={key} queued_total={manager.queued_count}")
+        )
+        manager.dismissed.connect(
+            lambda key: print(
+                f"dismissed={key} visible={manager.visible_count} "
+                f"queued={manager.queued_count}"
+            )
+        )
+        QTimer.singleShot(int(args.check_seconds * 1000), app.quit)
+
+    poller.start()
+    try:
+        return app.exec()
+    finally:
+        poller.request_stop()
+        poller.wait(3000)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_args(argv)
+    configure_console()
+
+    qt_argv = sys.argv if argv is None else [sys.argv[0], *argv]
+    app = QApplication(qt_argv)
+    app.setApplicationName("Pyisland Toast")
+
+    if args.source == "demo":
+        return run_demo(app, args)
+    return run_live(app, args)
 
 
 if __name__ == "__main__":
