@@ -1,10 +1,12 @@
 # Pyisland Toast 技术方案：Windows 顶部通知岛
 
-> 技术栈：Python 3.13、PySide6、Qt WebEngine、QWebChannel、Vue 3、Vite、WinRT UserNotificationListener。
+> 技术栈：Python 3.14、PySide6 6.12.1、Qt WebEngine、QWebChannel、Vue 3、Vite、WinRT `winrt-runtime` 4.x / `UserNotificationListener`。
 >
 > 目标形态：Windows 专用、类似手机顶部通知横幅；窗口宽度随通知内容自适应，支持不同 DPI、分辨率和多显示器。
 
-更新日期：2026-12-27
+更新日期：2026-12-28
+
+> 当前进度：M0 顶部窗口骨架和 M1 Vue 自适应卡片已完成，首个重构提交为 `87c03c1`；开发过程见 [`development-log.md`](./development-log.md)。
 
 ---
 
@@ -48,11 +50,11 @@
 
    开发阶段可以先验证当前 Python 进程的授权流程；正式分发、开机自启、后台任务和稳定的系统权限入口，建议使用 **Sparse Package（稀疏 MSIX 包标识）+ External Location**，而不是把整个项目强行改成完整 MSIX。
 
-5. **Python 3.14 需要先验证依赖轮子。**
+5. **Python 3.14 的基础运行链路已验证，但打包链路仍需单独验证。**
 
-   当前机器系统 Python 是 `3.13.16`，项目 `.venv` 是 `3.14.7`。PySide6、PyWinRT、打包工具对新 Python 版本的轮子支持可能存在时间差。
+   当前项目 `.venv` 为 Python `3.14.7`，已实际安装并运行 `PySide6 6.12.1`、`winrt-runtime 4.2.1` 和 `4!10.0.28000.3231` 系列 `winrt-Windows.*` 命名空间包，能够创建 WebEngine 窗口并读取通知。
 
-   第一个可运行里程碑建议优先使用 **Python 3.13**；等 `PySide6`、`winrt-*`、PyInstaller/Nuitka 都明确支持后再升级 3.14。
+   这并不等于 PyInstaller/Nuitka、QtWebEngineProcess 收集和 sparse package 注册已经验证。M5 打包阶段如果遇到新 Python 版本兼容问题，仍可临时回退到 Python 3.13 发布，但业务代码不应提前绑定 3.13 专属写法。
 
 ---
 
@@ -88,7 +90,8 @@ Python 调整窗口尺寸和顶部位置
 
 顶部通知通常同时只有 1～3 条。每条通知使用独立透明窗口有几个好处：
 
-- 窗口矩形紧贴单张卡片，卡片之间的空隙不会拦截鼠标。
+- 窗口矩形尽量紧贴单张卡片，卡片之间的大空隙不会拦截鼠标。
+- 需要注意：为了显示外阴影，卡片外围仍保留少量 padding；这部分在 M1 中仍属于原生窗口命中区域，不能假设 CSS 透明像素会自动穿透。
 - 单条通知关闭、动画、自动消失不会影响其他窗口。
 - 多显示器定位和屏幕热插拔处理更简单。
 - 不需要把多个卡片的不规则可见区域同步成 Windows 窗口 Region。
@@ -101,30 +104,27 @@ Python 调整窗口尺寸和顶部位置
 
 ### 3.1 Python 侧
 
-建议使用 Python 3.13，依赖大致如下：
+当前 `pyproject.toml` 已使用 Python 3.14 和 PyWinRT 4.x：
 
 ```toml
+requires-python = ">=3.14"
+
 dependencies = [
-    "PySide6>=6.8,<7",
-    "qasync>=0.28,<0.29",
-
-    # WinRT 通知读取
-    "winrt-runtime>=3,<4",
-    "winrt-Windows.Foundation>=3,<4",
-    "winrt-Windows.Foundation.Collections>=3,<4",
-    "winrt-Windows.UI.Notifications>=3,<4",
-    "winrt-Windows.UI.Notifications.Management>=3,<4",
-
-    # 读取应用图标、图片流时可能需要，按实际 import 补齐
-    "winrt-Windows.Storage.Streams>=3,<4",
+    "pyside6>=6.12.1",
+    "winrt-runtime>=4.2.1",
+    "winrt-windows-applicationmodel>=4!10.0.28000.3231",
+    "winrt-windows-foundation>=4!10.0.28000.3231",
+    "winrt-windows-foundation-collections>=4!10.0.28000.3231",
+    "winrt-windows-ui-notifications>=4!10.0.28000.3231",
+    "winrt-windows-ui-notifications-management>=4!10.0.28000.3231",
 ]
 ```
 
 说明：
 
-- `qasync` 用来把 asyncio 事件循环接入 Qt 主循环，适合在 UI 线程调用 `RequestAccessAsync()`。
-- 如果后续希望彻底去掉 `qasync`，可以把 WinRT 放到独立 QThread 的 asyncio 循环中，再通过 Qt Signal 回到 UI 线程；但第一版不建议同时改线程模型和 UI 架构。
-- `winrt-*` 每个命名空间对应独立 PyPI 包，不能只安装一个总包后假设所有命名空间都可用。
+- `winrt-*` 每个命名空间对应独立 PyPI 包，不能只安装 `winrt-runtime` 后假设所有命名空间都可导入；缺少 `NotificationKinds` 时，需要补的是 `winrt-Windows.UI.Notifications`，而不是旧版 `winsdk` 或 `winrt` 总包。
+- M0/M1 尚未引入 `qasync`，因为 UI 侧只有 Qt 定时器和桥接信号。M2 接入轮询时，优先评估独立 `QThread` + 该线程内 asyncio 事件循环，再通过 Qt Signal 把通知 DTO 发回 UI 线程；如果实现成本过高，再引入 `qasync` 把 asyncio 接入 Qt 主循环。
+- 读取应用图标流时，按实际 import 再补 `winrt-Windows.Storage.Streams`，不要提前加入未使用的大串依赖。
 
 ### 3.2 前端侧
 
@@ -137,47 +137,33 @@ dependencies = [
 
 ## 4. 推荐项目结构
 
-如果确认推倒重来，建议按职责拆成下面的结构，而不是把 WinRT、窗口定位、Vue 桥接全部写进 `app.py`：
+当前项目采用扁平包布局，M0/M1 已落地的结构如下：
 
 ```text
 Pyisland_toast/
 ├─ pyproject.toml
-├─ README.md
+├─ uv.lock
 ├─ docs/
-│  └─ notification-island-technical-plan.md
-├─ packaging/
-│  ├─ build.ps1
-│  └─ identity/
-│     ├─ AppxManifest.xml
-│     └─ Assets/
-├─ src/
-│  └─ pyisland_toast/
+│  ├─ notification-island-technical-plan.md
+│  └─ development-log.md
+├─ scripts/
+│  └─ check_winrt_notifications.py
+├─ pyisland_toast/
+│  ├─ __init__.py
+│  ├─ __main__.py
+│  ├─ app.py
+│  ├─ paths.py
+│  ├─ bridge/
+│  │  ├─ __init__.py
+│  │  └─ toast_bridge.py
+│  └─ windows/
 │     ├─ __init__.py
-│     ├─ __main__.py
-│     ├─ app.py
-│     ├─ config.py
-│     ├─ logging_setup.py
-│     │
-│     ├─ notifications/
-│     │  ├─ models.py
-│     │  ├─ winrt_source.py
-│     │  ├─ notification_service.py
-│     │  └─ dedupe.py
-│     │
-│     ├─ windows/
-│     │  ├─ screen_utils.py
-│     │  ├─ toast_window.py
-│     │  ├─ toast_manager.py
-│     │  └─ native_win32.py
-│     │
-│     ├─ bridge/
-│     │  └─ toast_bridge.py
-│     │
-│     ├─ tray.py
-│     └─ paths.py
-│
+│     ├─ native_win32.py
+│     ├─ screen_utils.py
+│     └─ toast_window.py
 └─ frontend/
    ├─ package.json
+   ├─ package-lock.json
    ├─ vite.config.js
    ├─ index.html
    ├─ public/
@@ -187,14 +173,26 @@ Pyisland_toast/
       ├─ main.js
       ├─ App.vue
       ├─ bridge.js
-      ├─ components/
-      │  ├─ NotificationCard.vue
-      │  └─ NotificationStack.vue
-      └─ styles/
-         └─ theme.css
+      └─ style.css
 ```
 
-如果使用 `src/` 布局，`pyproject.toml` 的 Hatch 包路径也要同步改成 `src/pyisland_toast`。
+M2 起按需要新增，而不是一次性创建空模块：
+
+```text
+pyisland_toast/
+├─ notifications/
+│  ├─ models.py
+│  ├─ winrt_source.py
+│  ├─ notification_service.py
+│  └─ dedupe.py
+├─ windows/
+│  └─ toast_manager.py
+├─ config.py
+├─ logging_setup.py
+└─ tray.py
+```
+
+当前 `pyproject.toml` 的 Hatch 包路径为 `pyisland_toast`，没有使用 `src/` 布局；后续若迁移到 `src/`，必须同步修改 `[tool.hatch.build.targets.wheel]`。
 
 ---
 
@@ -254,37 +252,57 @@ app_id + native_id + creation_time
 }
 ```
 
-Python 桥接对象最小接口：
+M1 已实现的桥接对象名为 `toastBridge`，接口如下：
 
 ```python
 class ToastBridge(QObject):
-    presentRequested = Signal(str)   # 展示或更新通知
-    dismissRequested = Signal(str)   # Python 要求前端播放退场动画
+    # Python -> JavaScript
+    presentRequested = Signal(str)    # JSON 字符串：展示或更新通知
+    dismissRequested = Signal()        # Python 要求前端播放退场动画
 
-    @Slot(str)
-    def report_size(self, payload: str):
-        """Vue 上报卡片实际尺寸。"""
-
-    @Slot(str)
-    def action_triggered(self, payload: str):
-        """Vue 上报关闭、点击按钮等操作。"""
+    # JavaScript -> Python 后再由 Python 内部转发的信号
+    frontendReady = Signal()
+    sizeChanged = Signal(float, float)
+    userCloseRequested = Signal()
+    closeFinishedRequested = Signal()
 
     @Slot()
-    def frontend_ready(self):
-        """前端完成 QWebChannel 和 Vue 挂载。"""
+    def frontend_ready(self) -> None: ...
+
+    @Slot(float, float)
+    def report_size(self, width: float, height: float) -> None: ...
+
+    @Slot()
+    def user_close(self) -> None: ...
+
+    @Slot()
+    def close_finished(self) -> None: ...
 ```
+
+M2 接入真实通知时，再增加带通知 ID 的动作接口，例如 `user_action(notification_id: str, action_id: str)`。不要让关闭按钮直接调用 WinRT 删除 API；“隐藏横幅”和“删除系统通知”需要是两个明确动作。
 
 ### 5.3 Vue 上报尺寸
 
-```json
-{
-  "width": 360,
-  "height": 112,
-  "animated": true
-}
+M1 没有把尺寸序列化成 JSON，而是通过 QWebChannel 直接传递两个数值：
+
+```javascript
+bridge.report_size(width, height)
 ```
 
-尺寸应包含卡片阴影和外边距，否则原生窗口可能裁掉阴影。
+尺寸取自最外层 `.stage` 的 `offsetWidth/offsetHeight`，因此包含卡片阴影所需的 padding。Python 侧会向上取整、限制最小尺寸和屏幕最大尺寸，再调用 `setFixedSize()` 并重新顶部居中。
+
+M1 的关键尺寸为：
+
+```text
+stage padding：16px
+卡片最大 CSS 宽度：560px
+Python 原生窗口最大宽度：600px
+卡片最小高度：54px
+应用图标：34×34px
+关闭按钮：24×24px
+```
+
+如果后续继续增大阴影模糊半径，需要同步增大 `.stage` padding；否则原生窗口边缘会裁掉阴影。
 
 ---
 
@@ -316,7 +334,7 @@ class ToastBridge(QObject):
 - 某些通知可能没有 `ToastGeneric` 绑定，需要降级为应用名或“收到一条新通知”。
 - 单条通知解析失败不能影响其他通知。
 
-核心 API：
+核心 API（已在 PyWinRT 4.x 中验证）：
 
 ```python
 from winrt.windows.ui.notifications import NotificationKinds
@@ -329,6 +347,12 @@ listener = UserNotificationListener.current
 status = await listener.request_access_async()
 notifications = await listener.get_notifications_async(NotificationKinds.TOAST)
 ```
+
+实测注意：
+
+- 普通 Python 进程可以没有 Windows 包身份，同时 `get_access_status()` 仍可能返回 `ALLOWED`；正式安装版的权限稳定性仍需通过 sparse package 验证。
+- 部分系统通知读取 `app_info.display_info.display_name` 时可能抛出 `OSError(22, '尚未实现')`。迁移到正式 Source 时必须按单条通知捕获异常，不能让一条异常中断整轮快照。
+- `NotificationBinding.get_text_elements()` 返回的是文本节点集合；第一个节点通常是标题，后续节点可作为正文，但不能假设所有应用都遵守该顺序。
 
 ### 6.3 应用图标
 
@@ -369,6 +393,13 @@ self.setAttribute(Qt.WA_ShowWithoutActivating, True)
 
 Windows 下还可以通过 ctypes 补充扩展样式，例如 `WS_EX_NOACTIVATE`，进一步避免显示通知时抢走当前窗口焦点。但不要默认加 `WS_EX_TRANSPARENT`，否则卡片按钮无法点击。
 
+鼠标命中测试需要特别区分：
+
+- `WS_EX_NOACTIVATE` 只表示不抢激活和焦点，不代表鼠标点击会穿透到下层窗口。
+- `Qt.WindowTransparentForInput`、顶层 `WA_TransparentForMouseEvents` 或 `WS_EX_TRANSPARENT` 会让整个窗口/控件子树不接收鼠标事件，关闭按钮也会失效。
+- Win32 分层窗口在特定绘制路径下支持按 color-key 或 alpha=0 区域穿透，但 Qt + QWebEngine/Chromium 的合成结果不能简单等同于“CSS 透明区域自动穿透”。
+- M1 接受卡片外围 16px 阴影 padding 仍属于窗口命中区域。M2 优先通过“一通知一窗口、控制阴影 padding、窗口尺寸紧贴卡片”降低遮挡；只有在确实需要大透明区域时，再评估 `setMask()`/`SetWindowRgn()` 或基于鼠标位置动态切换穿透样式。
+
 ### 7.2 宽度自适应闭环
 
 不能只靠 CSS `width: auto`，因为 QWebEngineView 的原生窗口尺寸不会自动跟随网页。
@@ -400,13 +431,18 @@ Windows 下还可以通过 ctypes 补充扩展样式，例如 `WS_EX_NOACTIVATE`
 宽度限制建议：
 
 ```text
-最小宽度：180～240px
-最大宽度：min(420px, 屏幕可用宽度 - 24px)
+最小有效上报尺寸：80×40px（小于该值时不收缩原生窗口）
+Python 最大窗口宽度：600px
+前端卡片最大宽度：560px
+屏幕左右安全边距：12px
+顶部边距：12px
 短文本：按内容收缩
-长文本：在最大宽度内换行，不做无限横向滚动
+长文本：M1 先单行省略；M2 再根据通知类型决定是否允许正文换行到 2～3 行
 ```
 
-旧项目里的跑马灯适合极短胶囊，但通知中心通常有标题和多行正文，第一版建议优先换行，不建议一上来做跑马灯。
+M1 为了实现“紧凑长条”，标题和正文都使用单行省略，并通过卡片 `title` 属性保留完整文本提示。后续如果要显示验证码或多行消息，应增加可展开状态，而不是默认把所有通知撑成高卡片。
+
+旧项目里的跑马灯适合极短胶囊，但通知中心通常有标题和正文，第一版不建议一上来做跑马灯。
 
 ### 7.3 多条通知堆叠
 
@@ -508,14 +544,15 @@ screen.availableGeometry()
 
 ### 9.2 组件边界
 
-建议第一版只做：
+M1 为了快速验证闭环，卡片模板、主题变量和尺寸上报都放在 `App.vue` 中，`bridge.js` 只负责 QWebChannel 连接。M2 接入多通知前再拆分为：
 
-- `NotificationCard.vue`：单条卡片。
-- `bridge.js`：QWebChannel 封装。
-- `sizeReporter.js`：ResizeObserver 尺寸上报。
-- `theme.css`：颜色、圆角、阴影、深色模式。
+- `components/NotificationCard.vue`：单条卡片。
+- `composables/useCardSize.js`：ResizeObserver 和尺寸上报。
+- `styles/theme.css`：颜色、圆角、阴影、浅色/深色变量。
 
 暂时不需要复杂的前端状态管理库。每个原生窗口只展示一条通知，Vue 内部只维护当前卡片和退场状态。
+
+当前深浅色通过 `@media (prefers-color-scheme: dark)` 跟随系统。若实测 Windows 切换主题后 WebEngine 不实时响应，再由 Python 监听 `QGuiApplication.styleHints().colorScheme()`，通过信号或 `runJavaScript()` 给 `document.body` 设置 `data-theme`。
 
 ### 9.3 安全渲染
 
@@ -529,16 +566,28 @@ screen.availableGeometry()
 开发模式：
 
 ```text
-http://localhost:5173
+uv run python -m pyisland_toast --dev
+# 并在另一个终端执行：npm --prefix frontend run dev
 ```
+
+Vite 地址固定为 `http://127.0.0.1:5173/`。
 
 生产模式：
 
 ```text
-frontend/dist/index.html
+npm --prefix frontend run build
+uv run python -m pyisland_toast
 ```
 
-通过 `QUrl.fromLocalFile()` 加载。Vite 构建时使用相对 base，例如 `base: './'`，避免 `file://` 下静态资源路径错误。
+通过 `QUrl.fromLocalFile()` 加载 `frontend/dist/index.html`。Vite 已配置 `base: './'`，避免 `file://` 下静态资源路径错误。修改前端后必须重新构建，除非使用 `--dev`。
+
+调试原生窗口边界时使用：
+
+```text
+uv run python -m pyisland_toast --debug-bounds
+```
+
+该参数会给前端 URL 增加 `debugBounds=1`，普通启动不显示红框。
 
 ---
 
@@ -653,68 +702,76 @@ Windows 后台任务 + Python COM 服务器的打包和注册复杂度较高，�
 
 ## 13. 分阶段开发里程碑
 
-### M0：项目骨架与顶部空窗口
+### M0：项目骨架与顶部空窗口（已完成）
 
 目标：先验证最关键的窗口形态。
 
-- 使用 Python 3.13 重建项目环境。
+- 使用 Python 3.14.7 和 PySide6 6.12.1 重建项目环境。
 - 初始化最小 PySide6 应用。
 - 创建无边框、透明、置顶、不抢焦点的顶部窗口。
-- 在主屏和鼠标所在屏顶部居中显示一个静态卡片。
-- 验证多屏和缩放不错位。
+- 支持主屏和鼠标所在屏顶部居中。
+- 接入屏幕可用区域、分辨率和 DPI 变化后的重新定位。
 
-验收标准：
+实际验收：
 
-- 运行后窗口出现在顶部居中。
-- 不抢当前窗口焦点。
-- 移动窗口、切换显示器、修改缩放后不出现明显错位。
+- `--check` 可输出屏幕可用区域和窗口几何信息。
+- 窗口使用 `availableGeometry()`，逻辑像素坐标不手动乘 DPR。
+- Win32 扩展样式补充为 `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`。
+- 多显示器不同缩放比例的长期真机矩阵仍需在 M2/M3 继续覆盖。
 
-### M1：Vue 卡片与尺寸自适应
+### M1：Vue 卡片与尺寸自适应（已完成）
 
 目标：打通 QWebChannel 和尺寸闭环。
 
-- 初始化 Vite + Vue3。
-- 完成标题、正文、应用名、图标的静态卡片。
-- 引入 `qwebchannel.js`。
-- Vue 通过 `ResizeObserver` 上报尺寸。
-- Python 根据内容调整窗口大小并保持顶部居中。
-- 支持关闭按钮和自动消失。
+- 初始化 Vite + Vue3 工程。
+- 完成左侧图标、标题、正文和关闭按钮的紧凑卡片。
+- 引入 `qwebchannel.js`，桥接对象名为 `toastBridge`。
+- Vue 通过 `ResizeObserver` 和 `requestAnimationFrame` 上报尺寸。
+- Python 根据内容整数化、钳制尺寸并保持顶部居中。
+- 支持用户关闭、Python 超时关闭、前端离场动画和安全销毁定时器。
+- 支持浅色/深色 CSS 变量和 `--debug-bounds` 调试边框。
+
+实际验收：
+
+- `npm run build` 通过，Python 编译检查通过。
+- 短文本窗口收缩，长文本在最大宽度内单行省略。
+- 标题在上、正文在下，均左对齐。
+- 阴影 padding 已减弱；调试红框可观察原生窗口边界。
+- 关闭按钮可点击；当前未开启整窗鼠标穿透。
+- 注意：卡片外围阴影 padding 仍会参与原生窗口命中，M2 通过单通知窗口和小 padding 降低影响。
+
+### M2：WinRT 通知服务、队列与多窗口堆叠（当前阶段）
+
+目标：从单条 Demo 变成可连续显示真实通知的管理器。
+
+通知采集部分：
+
+- 新增 `notifications/models.py`，定义 `AppInfo`、`NotificationItem` 和稳定 key。
+- 把诊断脚本中的权限检查、ToastGeneric 文本解析、包身份检查和单条异常隔离迁移到 `WinRTNotificationSource`。
+- 使用独立 QThread + asyncio 循环或受控轮询任务获取快照，通过 Qt Signal 回到 UI 线程。
+- 首次启动只建立基线，不批量弹出历史通知。
+- 使用 `native_id + creation_time + app_id` 去重；处理通知删除后同 ID 重建。
+- 权限拒绝或撤销时进入明确的错误/暂停状态，不能把空列表误判为没有通知。
+- 应用图标先支持内存缓存和 Data URL；读取失败时使用当前默认图标。
+
+窗口管理部分：
+
+- 新增 `ToastManager`，维护可见窗口、等待队列、纵向偏移和关闭补位。
+- 最多同时显示 3 条，其余进入队列；M2 不追求复杂弹性手势。
+- 支持自动消失、手动关闭、同应用同内容合并或更新。
+- 一条通知对应一个 `ToastWindow`，关闭动画结束后销毁窗口。
+- 支持 `cursor` / `primary` 屏幕策略，并在屏幕分辨率、可用区域或热插拔变化后重排。
+- 明确“仅隐藏横幅”和“删除系统通知”两种行为，M2 可先只做前者。
 
 验收标准：
 
-- 短文本窗口窄，长文本在最大宽度内换行并增高。
-- 不出现白色背景、阴影被裁剪或尺寸反馈死循环。
-- 关闭按钮可点击，且窗口透明区域不阻挡桌面操作。
-
-### M2：通知队列、堆叠和多屏管理
-
-目标：从单条 Demo 变成可连续显示的通知管理器。
-
-- 实现 `ToastManager`。
-- 最多显示 3 条，其余排队。
-- 关闭后其他窗口平滑上移。
-- 支持自动消失、手动关闭、同内容合并。
-- 支持主屏/鼠标屏/前台窗口屏策略。
-- 接入屏幕热插拔和分辨率变化重排。
-
-### M3：接入 WinRT 真实通知
-
-目标：读取真实系统通知。
-
-- 实现权限检查、首次授权和拒绝状态提示。
-- 实现 ToastGeneric 标题正文解析和应用图标读取。
-- 首次启动建立基线，不弹历史通知。
-- 轮询快照并输出新增通知。
-- 权限撤销后停止监听并更新托盘状态。
-
-验收标准：
-
-- 收到新 Toast 后顶部显示卡片。
+- 收到新 Toast 后顶部显示对应卡片。
 - 启动时不批量弹出旧通知。
 - 同一通知不会因轮询重复弹出。
-- 拒绝或撤销权限时有明确引导。
+- 连续多条通知不会重叠，关闭一条后其余窗口能平滑补位。
+- 拒绝或撤销权限时有明确日志和后续托盘提示入口。
 
-### M4：托盘、设置和系统操作
+### M3：托盘、设置和系统操作
 
 - 托盘暂停/恢复、退出、打开通知设置。
 - 配置屏幕来源、最大数量、免打扰和隐私模式。
@@ -722,7 +779,7 @@ Windows 后台任务 + Python COM 服务器的打包和注册复杂度较高，�
 - 可选：打开来源应用、复制验证码等自定义动作。
 - 日志中不记录通知正文。
 
-### M5：打包与分发
+### M4：打包与分发
 
 - 完成前端构建产物收集。
 - 完成 PyInstaller/Nuitka 打包脚本。
@@ -730,7 +787,7 @@ Windows 后台任务 + Python COM 服务器的打包和注册复杂度较高，�
 - 增加 sparse package 清单、签名和安装脚本。
 - 验证开机自启和通知权限状态。
 
-### M6：体验优化
+### M5：体验优化
 
 - 进场、退场、堆叠位移动画。
 - 深色/浅色主题和系统主题跟随。
@@ -742,14 +799,20 @@ Windows 后台任务 + Python COM 服务器的打包和注册复杂度较高，�
 
 ## 14. 可从旧版本复用的部分
 
-当前 Git `HEAD` 中仍保留旧实现，可按需查看：
+旧实现保留在重构前提交 `9e61fcd` 和远程 `dev` 分支中，可按需查看：
 
 ```bash
-git show HEAD:pyisland_toast/method/notification_watcher.py
-git show HEAD:pyisland_toast/app.py
-git show HEAD:toast_frontend/frontend/src/bridge.js
-git show HEAD:toast_frontend/frontend/src/App.vue
-git show HEAD:packaging/build.ps1
+git show 9e61fcd:pyisland_toast/method/notification_watcher.py
+git show 9e61fcd:pyisland_toast/app.py
+git show 9e61fcd:toast_frontend/frontend/src/bridge.js
+git show 9e61fcd:toast_frontend/frontend/src/App.vue
+git show 9e61fcd:packaging/build.ps1
+```
+
+如果需要一个长期可见的备份引用，可以额外创建分支或标签：
+
+```bash
+git branch backup/before-rewrite 9e61fcd
 ```
 
 建议复用：
@@ -768,14 +831,16 @@ git show HEAD:packaging/build.ps1
 
 ---
 
-## 15. 建议的第一步提交
+## 15. 当前提交与 M2 起步顺序
 
-开始编码前先做两件事：
+M0/M1 已在提交 `87c03c1` 中完成并推送到 `origin/main`。M2 不建议直接把 WinRT 轮询、队列、动画和多窗口全部写进 `app.py`，按下面顺序推进：
 
-1. 保留旧代码引用：创建 `archive/before-rewrite` 分支或标签指向当前 `9e61fcd`。
-2. 使用 Python 3.13 初始化 M0 骨架，只实现“顶部透明窗口 + 多屏定位”，不要立刻接入 WinRT 和前端构建。
+1. 先写 `notifications/models.py` 和纯函数去重逻辑，用假数据验证首次基线、新增、重复快照和删除后重建。
+2. 再把诊断脚本迁移为 `WinRTNotificationSource`，在独立线程/事件循环中输出模型或 Qt Signal。
+3. 用 `FakeNotificationSource` 接入 `ToastManager`，先验证多条排队、关闭补位和窗口位置。
+4. 最后把真实 Source 与 Manager 连接，避免权限、WinRT 线程、QWebChannel 和多窗口动画同时出问题。
 
-M0 验证通过后，再进入 Vue 尺寸自适应和真实通知接入，能显著降低窗口、WebEngine、权限、打包问题混在一起排查的复杂度。
+M2 完成后再进入托盘、配置、删除语义和打包，能继续保持每个阶段可单独验证。
 
 ---
 

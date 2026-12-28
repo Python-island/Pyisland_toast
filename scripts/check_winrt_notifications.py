@@ -1,34 +1,35 @@
 #!/usr/bin/env python3
 # /// script
-# requires-python = ">=3.11,<3.14"
+# requires-python = ">=3.14"
 # dependencies = [
-#   "winrt-Windows.Foundation>=3,<4",
-#   "winrt-Windows.Foundation.Collections>=3,<4",
-#   "winrt-Windows.ApplicationModel>=3,<4",
-#   "winrt-Windows.UI.Notifications>=3,<4",
-#   "winrt-Windows.UI.Notifications.Management>=3,<4",
+#   "winrt-runtime>=4.2.1",
+#   "winrt-Windows.Foundation>=4",
+#   "winrt-Windows.Foundation.Collections>=4",
+#   "winrt-Windows.ApplicationModel>=4",
+#   "winrt-Windows.UI.Notifications>=4",
+#   "winrt-Windows.UI.Notifications.Management>=4",
 # ]
 # ///
 """WinRT 通知读取能力诊断脚本。
 
-用法：
+在已同步项目依赖的环境中用法：
 
-    # 推荐：使用 uv 自动准备 Python 3.13 和依赖
-    uv run --python 3.13 scripts/check_winrt_notifications.py
+    # 读取当前权限和通知数量
+    uv run python scripts/check_winrt_notifications.py
 
     # 只读取当前权限和通知数量，不弹出授权请求
-    uv run --python 3.13 scripts/check_winrt_notifications.py --no-request
+    uv run python scripts/check_winrt_notifications.py --no-request
 
     # 持续监听新通知，每 2 秒轮询一次
-    uv run --python 3.13 scripts/check_winrt_notifications.py --watch 2
+    uv run python scripts/check_winrt_notifications.py --watch 2
 
     # 打印完整正文，不截断
-    uv run --python 3.13 scripts/check_winrt_notifications.py --full
+    uv run python scripts/check_winrt_notifications.py --full
 
     # 打开 Windows 通知设置页
-    uv run --python 3.13 scripts/check_winrt_notifications.py --open-settings
+    uv run python scripts/check_winrt_notifications.py --open-settings
 
-也可以在已安装依赖的 Python 3.13 环境中直接运行：
+也可以在已安装项目依赖的 Python 3.14 环境中直接运行：
 
     python scripts/check_winrt_notifications.py
 """
@@ -201,7 +202,7 @@ async def request_and_get_listener(args: argparse.Namespace) -> tuple[Any, str] 
     if status == UserNotificationListenerAccessStatus.DENIED:
         print("\n权限已被拒绝。RequestAccessAsync 通常不会再次弹窗。")
         print("请在 Windows“设置 → 系统 → 通知”中检查通知访问权限，或运行：")
-        print("  uv run --python 3.13 scripts/check_winrt_notifications.py --open-settings")
+        print("  uv run python scripts/check_winrt_notifications.py --open-settings")
         return listener, enum_name(status)
 
     if status != UserNotificationListenerAccessStatus.ALLOWED and not args.no_request:
