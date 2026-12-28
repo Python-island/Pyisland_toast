@@ -1,0 +1,41 @@
+:root {
+  color-scheme: dark;
+  font-family:
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    "PingFang SC",
+    "Segoe UI",
+    system-ui,
+    sans-serif;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  width: max-content;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: transparent;
+}
+
+#app {
+  display: inline-block;
+}
+
+/* 仅在 --debug-bounds 时显示，用于观察 QWebEngine/原生窗口实际边界。 */
+body.debug-bounds {
+  outline: 2px dashed #ff3b30;
+  outline-offset: -2px;
+  background: rgba(255, 59, 48, 0.06);
+}
+
+button {
+  font: inherit;
+}

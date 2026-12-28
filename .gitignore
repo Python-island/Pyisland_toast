@@ -15,6 +15,7 @@ node_modules/
 
 # Frontend build output
 toast_frontend/frontend/dist/
+frontend/dist/
 
 # IDE
 .idea/
