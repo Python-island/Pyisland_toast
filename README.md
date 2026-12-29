@@ -1,0 +1,150 @@
+# Pyisland Toast（Windows 顶部通知岛）
+
+把 Windows 通知中心里的 Toast 读出来，在屏幕顶部弹成圆角横幅——类似手机顶部那种通知岛。
+一条通知一个原生窗口，最多同时堆 3 条，其余排队，关闭后自动补位，宽度随内容自适应。
+
+> 技术栈：Python 3.14、PySide6 6.12.1、Qt WebEngine、QWebChannel、Vue 3 + Vite、WinRT `UserNotificationListener`、win11toast。
+
+## 现在能做什么
+
+- 读取 Windows 通知中心的真实 Toast，在屏幕顶部弹出横幅（默认跟随鼠标所在屏幕）。
+- 最多同时显示 3 条并按屏幕分组堆叠，超出的进入队列，关闭一条后其余上移补位。
+- 托盘菜单：状态、暂停/继续监听、检查通知权限、打开通知设置、退出。
+- 启动自检：启动时发一条“Pytoast正在运行”，并确认自己的通知源能读回它——既是提示，也是链路自检。
+- 没有真实通知时可以用假源演示排队与堆叠（`--source fake`）。
+
+## 开发进度
+
+| 阶段 | 内容 | 状态 |
+| --- | --- | --- |
+| M0 | 项目骨架与顶部空窗口 | 已完成 |
+| M1 | Vue 卡片与宽度自适应 | 已完成 |
+| M2 | WinRT 通知源、轮询线程、队列与多窗口堆叠 | 已完成 |
+| M3-1 | 最小托盘、监听控制器、启动自检 | 已完成 |
+| M3-2 | 本地 JSON 配置（屏幕来源、最大数量、免打扰、隐私模式、忽略应用） | 未开始 |
+| M3-3 | “仅隐藏”和“删除系统通知”两种关闭语义、动作接口 | 未开始 |
+| M3-4 | 前端拆分与时间戳显示 | 未开始 |
+| M4 | 打包与分发 | 未开始 |
+| M5 | 动画、主题跟随、全屏免打扰等体验优化 | 未开始 |
+
+详细方案见 [`docs/notification-island-technical-plan.md`](docs/notification-island-technical-plan.md)，逐次开发记录见 [`docs/development-log.md`](docs/development-log.md)。
+
+## 环境要求
+
+- Windows 11（WinRT `UserNotificationListener` 需要 Windows 10 1809 及以上）。
+- Python 3.14 及以上，推荐用 [uv](https://docs.astral.sh/uv/) 管理环境。
+- Node.js 22 + npm：只在需要构建前端时用。`frontend/dist/` 不入库，克隆后要先构建一次。
+
+## 快速开始
+
+```powershell
+uv sync
+
+cd frontend
+npm install
+npm run build
+cd ..
+
+uv run python -m pyisland_toast
+```
+
+也可以用安装好的入口命令：`uv run pyisland-toast`。
+
+第一次运行时 Windows 会弹窗询问是否允许读取通知。允许后：
+
+1. 系统会弹一条原生横幅“Pytoast正在运行”，同时通知岛在屏幕顶部再弹一次同样的卡片；
+2. 控制台输出 `[selfcheck] 通过：已读回启动通知 ...`，说明“读取 → 弹到顶部”这条链路是通的；
+3. 之后其他应用的新通知都会出现在屏幕顶部。
+
+如果拒绝了授权，托盘会显示“未获得通知读取权限”，在托盘里点“打开通知设置”开启后，再点“继续监听”。
+
+## 常用命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `uv run python -m pyisland_toast` | 读取真实通知，带托盘 |
+| `uv run python -m pyisland_toast --source fake` | 用内存假源演示排队、堆叠和补位 |
+| `uv run python -m pyisland_toast --source demo` | 只显示一条内置示例卡片（M1 行为） |
+| `uv run python -m pyisland_toast --dev` | 加载 Vite 开发服务器，需要先在 `frontend/` 里 `npm run dev` |
+| `uv run python -m pyisland_toast --source fake --check --check-seconds 12` | 自动化检查：打印关键事件后自动退出，不显示托盘 |
+| `uv run python -m unittest discover -s tests` | 运行全部单元测试（当前 106 项） |
+| `uv run python scripts/send_test_toast.py` | 用 win11toast 发几条真实测试通知 |
+| `uv run python scripts/check_winrt_notifications.py` | WinRT 通知读取能力诊断（权限、数量、持续监听） |
+
+## 命令行参数
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--source {winrt,fake,demo}` | `winrt` | 通知来源：真实通知 / 内存假源 / 单条示例 |
+| `--screen {cursor,primary}` | `cursor` | 横幅显示在鼠标所在屏幕还是主屏幕 |
+| `--interval` | `2.0` | 轮询间隔（秒） |
+| `--max-visible` | `3` | 同时显示的最大条数，其余排队 |
+| `--no-request-access` | 关 | 只查询通知权限，不主动弹系统授权框 |
+| `--no-tray` | 关 | 不显示系统托盘图标（`--check` 模式默认不显示） |
+| `--no-startup-toast` | 关 | 启动时不发“Pytoast正在运行”自检通知（仅对 `winrt` 源生效） |
+| `--dev` | 关 | 加载 `http://127.0.0.1:5173` 的 Vite 开发服务器 |
+| `--debug-bounds` | 关 | 在页面边缘显示调试边框，用来观察实际窗口尺寸 |
+| `--fake-count` | `5` | `fake` 模式依次推送几条通知 |
+| `--duration` | `12.0` | `demo` 模式示例通知的自动关闭时间（秒） |
+| `--check` | 关 | 检查模式：打印关键事件后自动退出 |
+| `--check-seconds` | `6.0` | 检查模式运行多久后退出（秒） |
+
+## 工作原理
+
+```text
+WinRT UserNotificationListener
+        │  轮询线程（QThread + 线程内 asyncio）
+        ▼
+  快照列表 ──► 启动自检的 snapshot_transform（给自己发的通知补标签）
+        │
+        ▼
+  去重与差异（首次只建基线，不弹历史通知）
+        │
+        ▼
+  ToastManager：最多 3 条、按屏幕分组堆叠、关闭补位
+        │
+        ▼
+  ToastWindow：QWebEngine + QWebChannel + Vue 卡片，上报尺寸后窗口按内容收缩
+```
+
+- 读取和发送是两条独立链路：读取只走 PyWinRT，发送（启动自检、测试脚本）用 win11toast。
+- 关闭横幅只隐藏自己的窗口，不调用 WinRT 删除接口；“隐藏横幅”和“删除系统通知”保持为两个独立动作。
+- 日志里只记录应用标识、数量和自检码，不记录通知正文。
+
+## 项目结构
+
+```text
+Pyisland_toast/
+├─ pyproject.toml / uv.lock
+├─ docs/
+│  ├─ notification-island-technical-plan.md   # 技术方案
+│  └─ development-log.md                      # 开发日志
+├─ scripts/
+│  ├─ check_winrt_notifications.py            # WinRT 诊断
+│  └─ send_test_toast.py                      # 发送测试通知
+├─ pyisland_toast/
+│  ├─ app.py             # 启动入口与命令行参数
+│  ├─ controller.py      # 监听状态机、权限探测、快照转换钩子
+│  ├─ tray.py            # 托盘图标、菜单与状态文案
+│  ├─ startup_check.py   # 启动自检：发送 + 读回确认
+│  ├─ paths.py           # 源码运行与打包的路径兼容
+│  ├─ bridge/            # QWebChannel 桥接
+│  ├─ notifications/     # 模型、去重、通知源（WinRT / 假源）、轮询线程
+│  └─ windows/           # 顶部窗口、堆叠管理、屏幕选择、Win32 细节
+├─ frontend/             # Vue 3 + Vite 卡片前端（dist 不入库）
+└─ tests/                # 标准库 unittest
+```
+
+## 已知限制
+
+- **无包身份进程发出的通知读不到应用信息**：这类通知（包括本程序用 win11toast 发的）连 `app_info` 都会抛 `OSError(22, '尚未实现')`，只能显示“未知应用”和默认图标。启动自检通知已在内部重新标记为 `Pyisland Toast`，其他应用的通知不做改写；应用名和图标的正确显示仍需用微信等真实应用验证。
+- **关闭横幅不会删除系统通知**：通知中心的记录还在，需要在系统里手动清除。
+- **权限被撤销后轮询会停止**：需要在托盘里点“继续监听”重新开始。
+- **发送方标识是 win11toast 默认的 `Python`**：正式打包后需要换成自己的 AUMID，否则通知中心里自检通知仍归在 Python 名下。
+- **托盘图标是静态的**：不随状态换色或叠加角标。
+- **多屏与缩放矩阵未完整覆盖**：100%/125%/150% 缩放、任务栏位置、屏幕热插拔等场景还没有系统验证。
+- **尚未打包**：没有 PyInstaller/Nuitka 脚本，也没有 sparse package 身份和开机自启。
+
+## 许可证
+
+[MIT](LICENSE) © Python island
