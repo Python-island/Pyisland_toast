@@ -147,7 +147,8 @@ Pyisland_toast/
 │  ├─ notification-island-technical-plan.md
 │  └─ development-log.md
 ├─ scripts/
-│  └─ check_winrt_notifications.py
+│  ├─ check_winrt_notifications.py
+│  └─ send_test_toast.py
 ├─ pyisland_toast/
 │  ├─ __init__.py
 │  ├─ __main__.py
@@ -192,13 +193,20 @@ pyisland_toast/
    └─ toast_manager.py   # 队列、堆叠、关闭补位
 ```
 
-M3 起按需要新增，而不是一次性创建空模块：
+M3-1 已落地的模块：
+
+```text
+pyisland_toast/
+├─ controller.py   # LiveController：监听状态机 + 权限探测线程
+└─ tray.py         # TrayController：托盘图标、菜单与状态文案
+```
+
+M3 后续按需要新增，而不是一次性创建空模块：
 
 ```text
 pyisland_toast/
 ├─ config.py
-├─ logging_setup.py
-└─ tray.py
+└─ logging_setup.py
 ```
 
 当前 `pyproject.toml` 的 Hatch 包路径为 `pyisland_toast`，没有使用 `src/` 布局；后续若迁移到 `src/`，必须同步修改 `[tool.hatch.build.targets.wheel]`。
@@ -361,6 +369,7 @@ notifications = await listener.get_notifications_async(NotificationKinds.TOAST)
 
 - 普通 Python 进程可以没有 Windows 包身份，同时 `get_access_status()` 仍可能返回 `ALLOWED`；正式安装版的权限稳定性仍需通过 sparse package 验证。
 - 部分系统通知读取 `app_info.display_info.display_name` 时可能抛出 `OSError(22, '尚未实现')`。迁移到正式 Source 时必须按单条通知捕获异常，不能让一条异常中断整轮快照。
+- 2026-12-29 实测补充：由无包身份进程发出的通知（例如 `scripts/send_test_toast.py` 用 win11toast 发送的 Toast）连 `app_info` 本身都会抛 `OSError(22, '尚未实现')`，显式指定 PowerShell AUMID 也一样。这类通知只能显示“未知应用”和默认图标，去重键退化为 `unknown:<通知 ID>`；因此应用名与图标显示需要用真实应用的通知验证。
 - `NotificationBinding.get_text_elements()` 返回的是文本节点集合；第一个节点通常是标题，后续节点可作为正文，但不能假设所有应用都遵守该顺序。
 
 ### 6.3 应用图标
@@ -602,14 +611,16 @@ uv run python -m pyisland_toast --debug-bounds
 
 ## 10. 托盘、设置和免打扰
 
-第一版可以先做最小托盘：
+第一版最小托盘已在 M3-1 落地（`tray.py` + `controller.py`）：
 
-- 暂停/继续通知监听。
-- 立即检查权限状态。
-- 打开 Windows 通知设置。
+- 暂停/继续通知监听（暂停后停止轮询线程，恢复时重置去重基线，避免补弹暂停期间的历史通知）。
+- 立即检查权限状态（`LiveController.check_access_async()` 在后台线程查询，结果通过信号回传）。
+- 打开 Windows 通知设置（`ms-settings:notifications`）。
 - 退出应用并清理 asyncio 任务、WebEngine 进程和托盘图标。
+- 菜单第一项实时显示状态文案：`正在监听通知` / `已暂停监听` / `未获得通知读取权限（<状态>）` / `监听出错：<详情>` / `已停止`。
+- 托盘图标用代码绘制，不依赖外部资源文件；`--no-tray` 可关闭托盘，检查模式（`--check`）默认不显示托盘。
 
-设置项可先保存在本地 JSON：
+仍然留给 M3-2 的设置项，先保存在本地 JSON：
 
 ```json
 {
@@ -786,11 +797,20 @@ Windows 后台任务 + Python COM 服务器的打包和注册复杂度较高，�
 - 真实源只读验证：权限 `ALLOWED`，10 条通知全部解析成功、0 条跳过，部分应用读到图标，其余使用默认图标。
 - 真实源 + 轮询线程无界面验证：1 秒间隔拿到 4 次快照，线程可干净停止。
 - 假源全链路（真实 WebEngine 窗口）：基线不弹历史通知，3 条显示 + 2 条排队，关闭后补位并全部自动消失。
-- 真实通知弹横幅的端到端尚未在真机验证；权限撤销后轮询会停止，需要重启进程，恢复入口留给 M3 托盘。
+- 真机端到端：用 `scripts/send_test_toast.py` 发送 3 条真实通知，同时运行应用，屏幕顶部可正常连续显示三条横幅。
+- 权限撤销后轮询会停止，恢复入口由 M3 托盘提供；win11toast 发出的通知读不到应用信息，详见 6.2 的实测补充。
 
 ### M3：托盘、设置和系统操作
 
-- 托盘暂停/恢复、退出、打开通知设置。
+M3-1 已完成（最小托盘与监听控制器）：
+
+- `controller.py`：`LiveController` 状态机（`starting` / `listening` / `paused` / `denied` / `error` / `stopped`），`statusChanged`、`accessChecked` 信号，`start` / `pause` / `resume` / `stop` / `check_access_async`。
+- `tray.py`：`TrayController` 托盘菜单（状态、暂停/继续、检查权限、打开通知设置、退出），`pauseRequested` / `resumeRequested` / `checkAccessRequested` / `openSettingsRequested` / `quitRequested` 信号。
+- `app.py` 改为通过 `LiveController` 驱动监听，`--no-tray` 可关闭托盘，检查模式默认不显示托盘。
+- 新增 `tests/test_controller.py`：控制器状态流转、权限拒绝、幂等启动、托盘文案与菜单信号，共 15 项；全套 84 项通过。
+
+M3 剩余范围：
+
 - 配置屏幕来源、最大数量、免打扰和隐私模式。
 - 支持“仅隐藏”和“删除系统通知”两种关闭行为。
 - 可选：打开来源应用、复制验证码等自定义动作。
@@ -861,7 +881,7 @@ M2 已按下面顺序完成，每一步都能单独验证：
 
 M3 建议顺序：
 
-1. 最小托盘：暂停/恢复监听、权限状态、打开通知设置、退出并清理轮询线程与 WebEngine 进程。
+1. 最小托盘：暂停/恢复监听、权限状态、打开通知设置、退出并清理轮询线程与 WebEngine 进程。（已完成，见 `controller.py` / `tray.py`）
 2. 本地 JSON 配置：屏幕来源、最大数量、免打扰、隐私模式、忽略应用。
 3. 明确“仅隐藏”和“删除系统通知”两个动作，并补 `user_action(notification_id, action_id)` 桥接接口。
 4. 前端拆分 `NotificationCard.vue`、`useCardSize.js`、`theme.css`，并显示时间戳。

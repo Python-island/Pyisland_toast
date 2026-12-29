@@ -101,3 +101,72 @@
 3. 明确“仅隐藏”和“删除系统通知”两个动作，并补 `user_action(notification_id, action_id)` 桥接接口。
 4. 前端拆分 `NotificationCard.vue`、`useCardSize.js`、`theme.css`，并显示时间戳。
 5. 覆盖技术方案 12.3 的真机矩阵：多屏、100%/125%/150% 缩放、任务栏位置、微信/QQ/邮件等模板。
+
+## 2026-12-29：真机端到端验证、win11toast 测试脚本与已知问题
+
+### 本次完成
+
+- 新增 `scripts/send_test_toast.py`：用 win11toast 发送测试通知，用来在真机上制造真实 Toast。
+  - 默认用非阻塞的 `notify()` 连续发送；`--progress` 演示进度通知；`--blocking` 演示阻塞的 `toast()`。
+  - 所有通知都带 `group`，`--clear --app-id <AUMID>` 只删除本脚本发送的那一组，不动其他应用的通知。
+  - 使用空 `launch` 的 XML 模板，避免点击通知时打开浏览器；脚本不发送按钮。
+  - win11toast 没有加入项目依赖，建议用 `uv run --no-project --with win11toast python scripts/send_test_toast.py` 运行。
+
+### 真机验证
+
+- 用脚本发送 3 条真实通知，同时运行 Pyisland Toast，屏幕顶部可以正常连续显示三条横幅。
+- 用项目自己的 `WinRTNotificationSource` 回读，通知确实进入通知中心（10 → 12 条），测试后已用 `--clear` 清理。
+
+### 发现的问题
+
+- **无包身份进程发出的通知读不到应用信息**：`UserNotification.app_info` 本身直接抛 `OSError(22, '尚未实现')`（E_NOTIMPL），使用 win11toast 默认 notifier 和显式指定 PowerShell AUMID 都一样。
+  - 影响：卡片显示“未知应用”并使用默认图标；去重键退化为 `unknown:<通知 ID>`（仍然唯一，不会误判重复）。
+  - 现状：`extract_app()` 已按单条通知降级，不会中断整轮快照。
+  - 结论：应用名和图标显示无法用这个脚本验证，需要用微信、手机连接等真实应用的通知验证。
+  - 后续：M3 可以在 payload 里区分“来源未知”，或在托盘里提示无法识别来源的通知数量。
+
+### win11toast 使用注意
+
+- `toast()` 是阻塞的：会一直等到通知被点击、关闭或失败才返回，连发多条会卡在第一条；非阻塞发送用 `notify()`。
+- 默认 XML 模板的 `launch="http:"` 会让点击通知时尝试打开浏览器。
+- `clear_toast()` 支持只按 `group` 清理，但需要传入与发送时一致的 `app_id`。
+- 默认 `app_id` 为 `Python`，本机可用；脚本额外准备了 PowerShell 的 AUMID 作为备选。
+
+## 2026-12-29：M3-1 最小托盘与监听控制器
+
+### 本次完成
+
+- 新增 `pyisland_toast/controller.py`：`LiveController(QObject)` 把“通知源 + 轮询线程 + ToastManager”收成一个状态机。
+  - 状态：`starting` / `listening` / `paused` / `denied` / `error` / `stopped`，通过 `statusChanged(state, detail)` 广播。
+  - 接口：`start()`（重复调用幂等，不会起两个轮询线程）、`pause()`、`resume()`、`stop()`、`check_access_async()`。
+  - 权限探测走后台线程（`_AccessProbe`），不阻塞 Qt 事件循环，结果由 `accessChecked(status)` 回传；查询异常时回传 `ERROR: ...` 而不是抛到主线程。
+  - `resume()` 会先 `ToastManager.reset_baseline()`，恢复监听时不会把暂停期间攒下的历史通知一次性补弹出来。
+- 新增 `pyisland_toast/tray.py`：`TrayController` 托盘菜单。
+  - 菜单项：状态（只读文案）、暂停/继续监听、检查通知权限、打开通知设置、退出。
+  - 图标由 `build_icon()` 用代码绘制，不依赖外部资源文件；`status_text()` / `can_pause()` 是纯函数，方便单测。
+  - `set_state()` 只更新状态文案、暂停/继续按钮文案和托盘提示（tooltip），图标本身不变。
+- `app.py` 改为通过 `LiveController` 驱动监听：托盘信号接到控制器的暂停/继续/检查权限，退出走 `app.quit()` 并在 `aboutToQuit` 里停止轮询线程；新增 `--no-tray`，检查模式（`--check`）默认不显示托盘。
+- 新增 `tests/test_controller.py`（15 项）：控制器状态流转、权限被拒、重复启动、暂停后不再产生快照、恢复重置基线、后台权限查询成功与失败，以及托盘文案和菜单信号。
+
+### 已验证
+
+- `python -m unittest discover -s tests`：84 项全部通过（M2 的 69 项 + 新增 15 项）。
+- `python -m compileall pyisland_toast tests scripts` 通过。
+- 假源全链路回归（`--source fake --check --check-seconds 10`）：状态按 `starting → listening → stopped` 打印，3 条显示 + 2 条排队、关闭补位、全部自动消失，行为与 M2 一致。
+- 托盘冒烟（独立短脚本，真实显示托盘图标约 3 秒）：`QSystemTrayIcon.isSystemTrayAvailable()` 为 `True`，状态文案随状态切换（`正在监听通知` → `未获得通知读取权限（DENIED）`），暂停/继续按钮文案对应正确，进程以 0 退出。
+
+### 当前实现边界
+
+- 托盘图标是静态的，没有按状态换色或叠加角标。
+- 暂停期间的通知不会补弹；恢复后只对之后新出现的通知弹横幅。
+- 权限被拒绝时托盘只提示状态并提供“打开通知设置”入口，不会替用户重新申请授权；授权后需要点“继续监听”重启轮询。
+- 退出时托盘图标随进程结束消失，轮询线程由 `stop()` 等待结束；WebEngine 子进程是否完全回收没有单独实测。
+- 托盘路径只做了约 3 秒冒烟，真实监听下长时间运行、反复暂停/继续的稳定性还没跑过。
+
+### 下一步（M3-2 及以后）
+
+1. 本地 JSON 配置：屏幕来源、最大数量、免打扰、隐私模式、忽略应用——具体口径还需要和用户确认。
+2. 明确“仅隐藏”和“删除系统通知”两个关闭动作，并补 `user_action(notification_id, action_id)` 桥接接口。
+3. 前端拆分 `NotificationCard.vue`、`useCardSize.js`、`theme.css`，并显示时间戳。
+4. 覆盖技术方案 12.3 的真机矩阵。
+

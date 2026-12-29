@@ -5,21 +5,25 @@ M2 阶段支持三种通知来源：
 - ``winrt``：读取 Windows 通知中心的真实 Toast（默认）。
 - ``fake``：内存假源，用于在没有真实通知时验证排队、堆叠和补位。
 - ``demo``：M1 的单条示例通知。
+
+M3 起 live 模式默认带系统托盘，可以暂停/继续监听、检查权限、打开通知设置和退出。
 """
 
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from datetime import datetime
 
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
+from .controller import LiveController
 from .notifications.fake_source import FakeNotificationSource
 from .notifications.models import AppInfo, NotificationItem
-from .notifications.poller import NotificationPollThread
 from .notifications.winrt_source import WinRTNotificationSource
+from .tray import TrayController
 from .windows.toast_manager import ToastManager
 from .windows.toast_window import ToastWindow
 
@@ -105,6 +109,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="只查询通知权限，不主动弹出系统授权框。",
     )
     parser.add_argument(
+        "--no-tray",
+        action="store_true",
+        help="不显示系统托盘图标（检查模式默认就不显示）。",
+    )
+    parser.add_argument(
         "--fake-count",
         type=int,
         default=5,
@@ -186,8 +195,26 @@ def run_demo(app: QApplication, args: argparse.Namespace) -> int:
     return app.exec()
 
 
+def print_status(state: str, detail: str = "") -> None:
+    """把控制器状态打印到控制台。"""
+    text = f"[notify] 状态：{state}"
+    if detail:
+        text += f"（{detail}）"
+    print(text)
+
+
+def open_notification_settings() -> None:
+    """打开 Windows 通知设置页。"""
+    if sys.platform != "win32":
+        return
+    try:
+        os.startfile("ms-settings:notifications")  # type: ignore[attr-defined]
+    except Exception as exc:  # noqa: BLE001 - 打开设置失败不应影响主流程
+        print(f"[warn] 打开通知设置失败：{exc!r}", file=sys.stderr)
+
+
 def run_live(app: QApplication, args: argparse.Namespace) -> int:
-    """M2 行为：轮询通知源，由 ToastManager 负责排队、堆叠和补位。"""
+    """M2/M3 行为：轮询通知源，由 ToastManager 负责排队、堆叠和补位。"""
     # 通知窗口关闭不代表应用退出，否则最后一条横幅消失时进程就结束了。
     app.setQuitOnLastWindowClosed(False)
 
@@ -212,16 +239,28 @@ def run_live(app: QApplication, args: argparse.Namespace) -> int:
     else:
         source = WinRTNotificationSource()
 
-    poller = NotificationPollThread(
+    controller = LiveController(
         source,
+        manager,
         interval=args.interval,
         request_access=not args.no_request_access,
     )
-    poller.snapshotReady.connect(manager.handle_snapshot)
-    poller.accessChanged.connect(lambda status: print(f"[notify] 权限状态：{status}"))
-    poller.failed.connect(
-        lambda message: print(f"[notify] {message}", file=sys.stderr)
-    )
+    controller.statusChanged.connect(print_status)
+    app.aboutToQuit.connect(controller.stop)
+
+    # 检查模式下不显示托盘，避免自动化验证时往系统托盘塞图标。
+    if not args.check and not args.no_tray:
+        tray = TrayController()
+        controller.statusChanged.connect(tray.set_state)
+        controller.accessChecked.connect(
+            lambda status: tray.show_message("通知权限", f"当前状态：{status}")
+        )
+        tray.pauseRequested.connect(controller.pause)
+        tray.resumeRequested.connect(controller.resume)
+        tray.checkAccessRequested.connect(controller.check_access_async)
+        tray.openSettingsRequested.connect(open_notification_settings)
+        tray.quitRequested.connect(app.quit)
+        tray.show()
 
     if args.check:
         manager.baselineEstablished.connect(
@@ -244,12 +283,11 @@ def run_live(app: QApplication, args: argparse.Namespace) -> int:
         )
         QTimer.singleShot(int(args.check_seconds * 1000), app.quit)
 
-    poller.start()
+    controller.start()
     try:
         return app.exec()
     finally:
-        poller.request_stop()
-        poller.wait(3000)
+        controller.stop()
 
 
 def main(argv: list[str] | None = None) -> int:
