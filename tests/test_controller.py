@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 import unittest
 
 from PySide6.QtCore import QEventLoop, QTimer
@@ -32,6 +33,12 @@ _app: QApplication | None = None
 def setUpModule() -> None:
     global _app
     _app = QApplication.instance() or QApplication([])
+    # 故意失败的用例会打 warning 日志，测试输出保持干净。
+    logging.disable(logging.WARNING)
+
+
+def tearDownModule() -> None:
+    logging.disable(logging.NOTSET)
 
 
 def make_item(native_id: int) -> NotificationItem:
@@ -186,6 +193,45 @@ class LiveControllerTests(unittest.TestCase):
         controller.check_access_async()
         self.assertTrue(run_until(lambda: bool(results)))
         self.assertTrue(results[0].startswith("ERROR"))
+
+    def test_snapshot_transform_applied_before_manager(self) -> None:
+        seen: list[list[NotificationItem]] = []
+
+        def transform(items: list[NotificationItem]) -> list[NotificationItem]:
+            seen.append(list(items))
+            return [make_item(99)]
+
+        controller = LiveController(
+            self.source,
+            self.manager,
+            interval=0.5,
+            snapshot_transform=transform,
+        )
+        self.addCleanup(controller.stop)
+
+        self.source.push(make_item(0))
+        controller.start()
+        self.assertTrue(run_until(lambda: len(self.manager.snapshots) >= 1))
+        self.assertEqual(len(seen[0]), 1)
+        self.assertEqual(self.manager.snapshots[0][0].native_id, 99)
+
+    def test_snapshot_transform_failure_falls_back(self) -> None:
+        def transform(items: list[NotificationItem]) -> list[NotificationItem]:
+            raise RuntimeError("boom")
+
+        controller = LiveController(
+            self.source,
+            self.manager,
+            interval=0.5,
+            snapshot_transform=transform,
+        )
+        self.addCleanup(controller.stop)
+
+        self.source.push(make_item(0))
+        controller.start()
+        self.assertTrue(run_until(lambda: len(self.manager.snapshots) >= 1))
+        self.assertEqual(len(self.manager.snapshots[0]), 1)
+        self.assertEqual(self.manager.snapshots[0][0].native_id, 0)
 
 
 class TrayTextTests(unittest.TestCase):

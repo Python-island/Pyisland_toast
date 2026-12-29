@@ -170,3 +170,42 @@
 3. 前端拆分 `NotificationCard.vue`、`useCardSize.js`、`theme.css`，并显示时间戳。
 4. 覆盖技术方案 12.3 的真机矩阵。
 
+## 2026-12-29：M3-1 补充 启动自检通知与 win11toast 依赖
+
+### 本次完成
+
+- `win11toast>=0.36.3` 保留为项目依赖（`pyproject.toml` + `uv.lock`），`.venv` 已安装。
+- 新增 `pyisland_toast/startup_check.py`：启动自检。
+  - 真实源（`winrt`）在通知基线建立之后，用 win11toast 发一条标题为“Pytoast正在运行”的通知，正文带 4 位十六进制自检码，用来确认读到的是本次启动发的那条。
+  - 发送前先用 `clear_toast(app_id, group="pyisland-startup")` 清掉上一次运行留下的启动通知，避免每次启动都在通知中心攒一条；清理失败不影响发送。
+  - `app_id` 先试 win11toast 默认的 `Python`，失败再退到 PowerShell 的 AUMID；全部失败时发 `failed` 信号，不影响主流程。
+  - 在随后的快照里按“标题 + 自检码”确认读回：读回即 `passed`，15 秒内没读回或发送失败即 `failed`；结果打印到控制台，托盘模式下再用气泡提示一次。
+  - 无包身份进程发出的通知读不到应用信息，所以自己的启动通知会在快照进入窗口管理器之前重新标成 `Pyisland Toast` 并补上托盘图标渲染出来的 PNG；其他应用的通知一律不改写。
+- `controller.py` 增加可选的 `snapshot_transform`：快照交给 `ToastManager` 之前先过一遍转换函数（自检就挂在这里），并新增 `snapshotReceived` 信号；转换抛异常时回退到原始快照，不会让正常通知消失。
+- `app.py` 接入自检：新增 `--no-startup-toast`；假源和 demo 源不发自检通知（假源读不到 win11toast 的通知）。
+- `scripts/send_test_toast.py` 文档改为“win11toast 已是项目依赖”，运行方式改成 `uv run python scripts/send_test_toast.py`。
+- 新增 `tests/test_startup_check.py`（20 项）、`tests/test_controller.py` 增加 2 项快照转换测试。
+
+### 已验证
+
+- `python -m unittest discover -s tests`：106 项全部通过。
+- `python -m compileall pyisland_toast tests scripts` 通过。
+- 真机（`--source winrt --check --check-seconds 12 --interval 2`）连续两次运行都输出：
+  `[selfcheck] 已发送启动通知 app_id=Python` → `[selfcheck] 通过：已读回启动通知 pyisland.toast.startup|<通知 ID>|<创建时间>`，随后顶部弹出该横幅并自动消失；加清理逻辑后复跑同样通过。
+
+### 当前实现边界
+
+- 自检通知发出去后，Windows 自己会弹一条原生横幅，我们的通知岛会再弹一次卡片，两条内容相同，属预期。
+- 自检只证明“读取 → 弹到顶部”这条链路通，不能证明真实应用的应用名和图标显示正确（那仍需用微信等真实应用验证）。
+- 发送用的是 win11toast 默认的 `Python` 标识，没有包身份；将来打包成正式应用后需要换成自己的 AUMID，否则通知中心里这条通知仍归在 Python 名下。
+- 超时固定 15 秒；轮询间隔 2 秒时通常第 1～2 次快照就能读回。
+- 清理只针对 `group="pyisland-startup"`，不会动其他应用的通知。
+- win11toast 0.36.3 在 Python 3.14 首次导入会打一条 `SyntaxWarning: 'return' in a 'finally' block`（第三方源码，无害）。
+
+### 下一步（M3-2 及以后）
+
+1. 本地 JSON 配置：屏幕来源、最大数量、免打扰、隐私模式、忽略应用——具体口径还需要和用户确认。
+2. 明确“仅隐藏”和“删除系统通知”两个关闭动作，并补 `user_action(notification_id, action_id)` 桥接接口。
+3. 前端拆分 `NotificationCard.vue`、`useCardSize.js`、`theme.css`，并显示时间戳。
+4. 覆盖技术方案 12.3 的真机矩阵。
+

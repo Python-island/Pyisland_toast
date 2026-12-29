@@ -111,6 +111,7 @@ requires-python = ">=3.14"
 
 dependencies = [
     "pyside6>=6.12.1",
+    "win11toast>=0.36.3",
     "winrt-runtime>=4.2.1",
     "winrt-windows-applicationmodel>=4!10.0.28000.3231",
     "winrt-windows-foundation>=4!10.0.28000.3231",
@@ -123,6 +124,7 @@ dependencies = [
 说明：
 
 - `winrt-*` 每个命名空间对应独立 PyPI 包，不能只安装 `winrt-runtime` 后假设所有命名空间都可导入；缺少 `NotificationKinds` 时，需要补的是 `winrt-Windows.UI.Notifications`，而不是旧版 `winsdk` 或 `winrt` 总包。
+- `win11toast` 只用于“发出”通知：启动自检（`startup_check.py`）和 `scripts/send_test_toast.py`；读取仍然只走 PyWinRT 的 `UserNotificationListener`，两者不要混用。
 - M0/M1 尚未引入 `qasync`，因为 UI 侧只有 Qt 定时器和桥接信号。M2 接入轮询时，优先评估独立 `QThread` + 该线程内 asyncio 事件循环，再通过 Qt Signal 把通知 DTO 发回 UI 线程；如果实现成本过高，再引入 `qasync` 把 asyncio 接入 Qt 主循环。
 - 读取应用图标流时，按实际 import 再补 `winrt-Windows.Storage.Streams`，不要提前加入未使用的大串依赖。
 
@@ -197,8 +199,9 @@ M3-1 已落地的模块：
 
 ```text
 pyisland_toast/
-├─ controller.py   # LiveController：监听状态机 + 权限探测线程
-└─ tray.py         # TrayController：托盘图标、菜单与状态文案
+├─ controller.py     # LiveController：监听状态机 + 权限探测线程 + 快照转换
+├─ tray.py           # TrayController：托盘图标、菜单与状态文案
+└─ startup_check.py  # StartupSelfCheck：启动自检通知的发送与读回确认
 ```
 
 M3 后续按需要新增，而不是一次性创建空模块：
@@ -370,6 +373,7 @@ notifications = await listener.get_notifications_async(NotificationKinds.TOAST)
 - 普通 Python 进程可以没有 Windows 包身份，同时 `get_access_status()` 仍可能返回 `ALLOWED`；正式安装版的权限稳定性仍需通过 sparse package 验证。
 - 部分系统通知读取 `app_info.display_info.display_name` 时可能抛出 `OSError(22, '尚未实现')`。迁移到正式 Source 时必须按单条通知捕获异常，不能让一条异常中断整轮快照。
 - 2026-12-29 实测补充：由无包身份进程发出的通知（例如 `scripts/send_test_toast.py` 用 win11toast 发送的 Toast）连 `app_info` 本身都会抛 `OSError(22, '尚未实现')`，显式指定 PowerShell AUMID 也一样。这类通知只能显示“未知应用”和默认图标，去重键退化为 `unknown:<通知 ID>`；因此应用名与图标显示需要用真实应用的通知验证。
+- 2026-12-29 补充：我们自己发的启动自检通知同样读不到应用信息，`startup_check.py` 会在快照进入窗口管理器之前按标题把它重新标成 `Pyisland Toast` 并补上自己的图标（`LiveController` 的 `snapshot_transform`）；其他应用发来的通知不做任何改写。
 - `NotificationBinding.get_text_elements()` 返回的是文本节点集合；第一个节点通常是标题，后续节点可作为正文，但不能假设所有应用都遵守该顺序。
 
 ### 6.3 应用图标
@@ -804,10 +808,12 @@ Windows 后台任务 + Python COM 服务器的打包和注册复杂度较高，�
 
 M3-1 已完成（最小托盘与监听控制器）：
 
-- `controller.py`：`LiveController` 状态机（`starting` / `listening` / `paused` / `denied` / `error` / `stopped`），`statusChanged`、`accessChecked` 信号，`start` / `pause` / `resume` / `stop` / `check_access_async`。
+- `controller.py`：`LiveController` 状态机（`starting` / `listening` / `paused` / `denied` / `error` / `stopped`），`statusChanged`、`accessChecked`、`snapshotReceived` 信号，`start` / `pause` / `resume` / `stop` / `check_access_async`，以及可选的 `snapshot_transform`（快照交给窗口管理器之前的改写钩子，转换失败时回退到原始快照）。
 - `tray.py`：`TrayController` 托盘菜单（状态、暂停/继续、检查权限、打开通知设置、退出），`pauseRequested` / `resumeRequested` / `checkAccessRequested` / `openSettingsRequested` / `quitRequested` 信号。
-- `app.py` 改为通过 `LiveController` 驱动监听，`--no-tray` 可关闭托盘，检查模式默认不显示托盘。
-- 新增 `tests/test_controller.py`：控制器状态流转、权限拒绝、幂等启动、托盘文案与菜单信号，共 15 项；全套 84 项通过。
+- `startup_check.py`：`StartupSelfCheck` 启动自检。真实源在通知基线建立后用 win11toast 发一条“Pytoast正在运行”（正文带 4 位自检码），发送前先清掉同分组里上一次运行留下的启动通知；随后在快照里确认能读回本次通知，读回即 `passed`，发送失败或 15 秒超时即 `failed`，结果打印到控制台并用托盘气泡提示。自己的启动通知会被重新标成 `Pyisland Toast` 并补上自己的图标。
+- `app.py` 改为通过 `LiveController` 驱动监听，`--no-tray` 可关闭托盘，`--no-startup-toast` 可关闭启动自检（假源和 demo 源本来就不发），检查模式默认不显示托盘。
+- 新增 `tests/test_controller.py`（17 项）与 `tests/test_startup_check.py`（20 项）：控制器状态流转、权限拒绝、幂等启动、快照转换与回退、托盘文案与菜单信号、自检发送/读回/超时/失败降级；全套 106 项通过。
+- 真机验证：`--source winrt` 启动后依次输出 `已发送启动通知 app_id=Python`、`通过：已读回启动通知 pyisland.toast.startup|<通知 ID>|<创建时间>`，并在屏幕顶部弹出该横幅后自动消失。
 
 M3 剩余范围：
 
@@ -882,6 +888,7 @@ M2 已按下面顺序完成，每一步都能单独验证：
 M3 建议顺序：
 
 1. 最小托盘：暂停/恢复监听、权限状态、打开通知设置、退出并清理轮询线程与 WebEngine 进程。（已完成，见 `controller.py` / `tray.py`）
+2. 启动自检：win11toast 发一条“Pytoast正在运行”，并确认自己的通知源能读回它。（已完成，见 `startup_check.py`）
 2. 本地 JSON 配置：屏幕来源、最大数量、免打扰、隐私模式、忽略应用。
 3. 明确“仅隐藏”和“删除系统通知”两个动作，并补 `user_action(notification_id, action_id)` 桥接接口。
 4. 前端拆分 `NotificationCard.vue`、`useCardSize.js`、`theme.css`，并显示时间戳。

@@ -7,6 +7,9 @@ M2 阶段支持三种通知来源：
 - ``demo``：M1 的单条示例通知。
 
 M3 起 live 模式默认带系统托盘，可以暂停/继续监听、检查权限、打开通知设置和退出。
+
+真实源（``winrt``）启动后会在通知基线建立时发一条“Pytoast正在运行”，
+并确认自己的通知源能读回它（启动自检）；``--no-startup-toast`` 可关闭。
 """
 
 from __future__ import annotations
@@ -23,6 +26,7 @@ from .controller import LiveController
 from .notifications.fake_source import FakeNotificationSource
 from .notifications.models import AppInfo, NotificationItem
 from .notifications.winrt_source import WinRTNotificationSource
+from .startup_check import StartupSelfCheck
 from .tray import TrayController
 from .windows.toast_manager import ToastManager
 from .windows.toast_window import ToastWindow
@@ -112,6 +116,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--no-tray",
         action="store_true",
         help="不显示系统托盘图标（检查模式默认就不显示）。",
+    )
+    parser.add_argument(
+        "--no-startup-toast",
+        action="store_true",
+        help="启动时不发送“Pytoast正在运行”自检通知（仅对 winrt 源生效）。",
     )
     parser.add_argument(
         "--fake-count",
@@ -239,16 +248,37 @@ def run_live(app: QApplication, args: argparse.Namespace) -> int:
     else:
         source = WinRTNotificationSource()
 
+    # 启动自检只对真实源有意义：假源读不到 win11toast 发出的通知。
+    selfcheck: StartupSelfCheck | None = None
+    if args.source == "winrt" and not args.no_startup_toast:
+        selfcheck = StartupSelfCheck(parent=app)
+        # 基线建立之后再发：基线之前的通知只会被当成历史通知，不会弹出来。
+        manager.baselineEstablished.connect(lambda _count: selfcheck.start())
+
     controller = LiveController(
         source,
         manager,
         interval=args.interval,
         request_access=not args.no_request_access,
+        snapshot_transform=selfcheck.feed if selfcheck is not None else None,
     )
     controller.statusChanged.connect(print_status)
     app.aboutToQuit.connect(controller.stop)
 
+    if selfcheck is not None:
+        app.aboutToQuit.connect(selfcheck.cancel)
+        selfcheck.sent.connect(
+            lambda app_id: print(f"[selfcheck] 已发送启动通知 app_id={app_id}")
+        )
+        selfcheck.passed.connect(
+            lambda key: print(f"[selfcheck] 通过：已读回启动通知 {key}")
+        )
+        selfcheck.failed.connect(
+            lambda reason: print(f"[selfcheck] 失败：{reason}", file=sys.stderr)
+        )
+
     # 检查模式下不显示托盘，避免自动化验证时往系统托盘塞图标。
+    tray: TrayController | None = None
     if not args.check and not args.no_tray:
         tray = TrayController()
         controller.statusChanged.connect(tray.set_state)
@@ -260,6 +290,13 @@ def run_live(app: QApplication, args: argparse.Namespace) -> int:
         tray.checkAccessRequested.connect(controller.check_access_async)
         tray.openSettingsRequested.connect(open_notification_settings)
         tray.quitRequested.connect(app.quit)
+        if selfcheck is not None:
+            selfcheck.passed.connect(
+                lambda _key: tray.show_message("启动自检", "已成功读回启动通知")
+            )
+            selfcheck.failed.connect(
+                lambda reason: tray.show_message("启动自检", f"未通过：{reason}")
+            )
         tray.show()
 
     if args.check:

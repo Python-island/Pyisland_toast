@@ -9,9 +9,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+from collections.abc import Callable, Iterable
 
 from PySide6.QtCore import QObject, Signal
 
+from .notifications.models import NotificationItem
 from .notifications.poller import NotificationPollThread
 from .notifications.source import ACCESS_ALLOWED, NotificationSource
 from .windows.toast_manager import ToastManager
@@ -47,6 +49,8 @@ class LiveController(QObject):
     statusChanged = Signal(str, str)
     #: 手动检查权限的结果。
     accessChecked = Signal(str)
+    #: 已经过 ``snapshot_transform`` 处理、即将交给窗口管理器的快照。
+    snapshotReceived = Signal(object)
 
     def __init__(
         self,
@@ -55,6 +59,8 @@ class LiveController(QObject):
         *,
         interval: float = 2.0,
         request_access: bool = True,
+        snapshot_transform: Callable[[list[NotificationItem]], list[NotificationItem]]
+        | None = None,
         parent: QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -62,6 +68,7 @@ class LiveController(QObject):
         self._manager = manager
         self._interval = interval
         self._request_access = request_access
+        self._snapshot_transform = snapshot_transform
         self._poller: NotificationPollThread | None = None
         self._state = STATE_STOPPED
         self._detail = ""
@@ -96,7 +103,7 @@ class LiveController(QObject):
             request_access=self._request_access,
             parent=self,
         )
-        poller.snapshotReady.connect(self._manager.handle_snapshot)
+        poller.snapshotReady.connect(self._on_snapshot)
         poller.accessChanged.connect(self._on_access_changed)
         poller.failed.connect(self._on_failed)
 
@@ -137,6 +144,20 @@ class LiveController(QObject):
 
     # ---- 内部 ----
 
+    def _on_snapshot(self, snapshot: Iterable[NotificationItem]) -> None:
+        """把快照交给转换函数（启动自检用），再交给窗口管理器。"""
+        items = list(snapshot)
+        transform = self._snapshot_transform
+        if transform is not None:
+            try:
+                items = list(transform(items))
+            except Exception:  # noqa: BLE001 - 转换失败不能影响正常展示
+                logger.warning("快照转换失败，改用原始快照", exc_info=True)
+                items = list(snapshot)
+
+        self.snapshotReceived.emit(items)
+        self._manager.handle_snapshot(items)
+
     def _stop_poller(self, wait_ms: int) -> None:
         poller = self._poller
         if poller is None:
@@ -149,7 +170,7 @@ class LiveController(QObject):
                 logger.warning("轮询线程未在 %dms 内退出", wait_ms)
 
         try:
-            poller.snapshotReady.disconnect(self._manager.handle_snapshot)
+            poller.snapshotReady.disconnect(self._on_snapshot)
         except Exception:  # noqa: BLE001 - 可能已经断开
             pass
 

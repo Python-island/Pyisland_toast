@@ -4,6 +4,7 @@ version = "0.1.0"
 requires-python = ">=3.14"
 dependencies = [
     "pyside6>=6.12.1",
+    "win11toast>=0.36.3",
     "winrt-runtime>=4.2.1",
     "winrt-windows-applicationmodel>=4!10.0.28000.3231",
     "winrt-windows-foundation>=4!10.0.28000.3231",
