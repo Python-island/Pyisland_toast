@@ -22,7 +22,7 @@ from PySide6.QtWidgets import QVBoxLayout, QWidget
 from ..bridge import ToastBridge
 from ..paths import dist_index
 from .native_win32 import apply_no_activate
-from .screen_utils import choose_screen, top_center_rect
+from .screen_utils import choose_screen, top_center_rect, top_right_rect
 from .webengine_profile import shared_profile
 
 #: 窗口距屏幕可用区域顶部的距离。留出一段，避免压住浏览器、IDE 等软件的工具栏。
@@ -31,6 +31,10 @@ INITIAL_WIDTH = 600
 INITIAL_HEIGHT = 90
 MAX_WINDOW_WIDTH = 600
 SCREEN_SIDE_MARGIN = 12
+
+#: 窗口锚点：``top`` 顶部居中（通知），``top-right`` 右上角（限流告示）。
+ANCHOR_TOP = "top"
+ANCHOR_TOP_RIGHT = "top-right"
 
 # 前端迟迟不上报尺寸时的兜底显示时间，避免窗口一直不出现。
 SHOW_FALLBACK_MS = 1200
@@ -44,8 +48,9 @@ MOVE_ANIMATION_MS = 180
 class ToastWindow(QWidget):
     """屏幕顶部的通知窗口，窗口尺寸由 Vue 内容上报后调整。
 
-    整个应用只有一个实例：新通知直接替换窗口里的内容，旧通知立刻消失，
-    不会另开窗口往下排。
+    通知窗口整个应用只有一个实例：新通知直接替换窗口里的内容，旧通知立刻消失，
+    不会另开窗口往下排。限流告示用 ``anchor="top-right"`` 另开一个右上角窗口，
+    这样它不会挡住顶部中间的通知。
     """
 
     #: 窗口已经关闭（动画结束、兜底关闭都会触发，只触发一次）。
@@ -60,6 +65,7 @@ class ToastWindow(QWidget):
         screen_mode: str = "cursor",
         dev: bool | None = None,
         debug_bounds: bool = False,
+        anchor: str = ANCHOR_TOP,
         parent: QWidget | None = None,
     ):
         flags = (
@@ -71,6 +77,7 @@ class ToastWindow(QWidget):
         super().__init__(parent, flags)
 
         self._screen_mode = screen_mode
+        self._anchor = anchor if anchor in (ANCHOR_TOP, ANCHOR_TOP_RIGHT) else ANCHOR_TOP
         self._top_margin = TOP_MARGIN
         self._dev = self._resolve_dev(dev)
         self._debug_bounds = debug_bounds
@@ -216,12 +223,18 @@ class ToastWindow(QWidget):
         screen = self.current_screen()
         if screen is None:
             return None
-        rect = top_center_rect(
-            screen,
-            self.width(),
-            self.height(),
-            self._top_margin + self._stack_offset,
-        )
+
+        top = self._top_margin + self._stack_offset
+        if self._anchor == ANCHOR_TOP_RIGHT:
+            rect = top_right_rect(
+                screen,
+                self.width(),
+                self.height(),
+                top,
+                SCREEN_SIDE_MARGIN,
+            )
+        else:
+            rect = top_center_rect(screen, self.width(), self.height(), top)
         return rect.topLeft()
 
     def _apply_position(self, animate: bool) -> None:

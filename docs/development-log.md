@@ -342,20 +342,50 @@
 - 圆角四角是透明像素，但窗口命中区域仍是整个矩形（没有做 Region 裁剪）。
 - 窗口距屏幕顶部仍是 12px（`TOP_MARGIN`），这次没有改。
 
-## 2026-12-31：顶部边距从 12px 调到 48px
+## 2026-12-31：顶部边距从 12px 下移（最终 40px）
 
 ### 本次完成
 
 - 用户反馈通知窗口太靠近屏幕上边缘，会挡住浏览器、IDE 等软件的工具栏。
-- `pyisland_toast/windows/toast_window.py` 的 `TOP_MARGIN` 从 12 改为 48，并补了注释说明原因；技术方案 7.2 的关键尺寸同步。
+- `pyisland_toast/windows/toast_window.py` 的 `TOP_MARGIN` 从 12 下移并补了注释说明原因；技术方案 7.2 的关键尺寸同步。
+- 先按 48px 验证，提交前用户自行改成 **40px**，所以入库版本和文档都以 40px 为准（提交信息里写的 48px 与代码不一致，未改写历史）。
 
 ### 已验证
 
-- 用 `top_center_rect()` 直接计算：主屏可用区域 `(0,0,1536x912)`、卡片 `538x57` 时，窗口矩形为 `(499,48,538x57)`，顶部从 12px 下移到 48px。
+- 用 `top_center_rect()` 直接计算：主屏可用区域 `(0,0,1536x912)`、卡片 `538x57` 时，48px 对应窗口矩形 `(499,48,538x57)`；当前代码为 40px，实测告示窗口与通知窗口的 `y` 都是 40。
 - `python -m unittest discover -s tests`：150 项通过；`--source demo --check` 正常上报 `538x57`。
 
 ### 当前实现边界
 
 - 边距仍是代码里的常量，没有命令行参数；想再调直接改 `TOP_MARGIN`。
 - `top_center_rect()` 内部也用同一个 `top_margin` 做宽高钳制（左右各减一次），边距调大后极窄屏幕上的最大宽度会跟着变小；本机 1536 宽下窗口最大 600px，不受影响。
+
+## 2026-12-31：告示改到右上角独立窗口，不再挡通知、不再丢弃通知
+
+### 本次完成
+
+- 用户反馈：告示占着顶部通知窗口，既挡通知又导致通知被丢弃，要求把告示挪到右上角。
+- `pyisland_toast/windows/screen_utils.py`：新增 `top_right_rect()`（可用区域右上角，距右边 `SCREEN_SIDE_MARGIN`、距顶部 `top_margin`）。
+- `pyisland_toast/windows/toast_window.py`：新增 `anchor` 参数（`ANCHOR_TOP` 顶部居中 / `ANCHOR_TOP_RIGHT` 右上角），`_target_pos()` 按锚点选几何函数。
+- `pyisland_toast/windows/toast_manager.py`：
+  - 新增 `prompt_window_factory` 和告示状态（`prompt_key` / `prompt_item` / `prompt_visible` / `has_prompt_window`），通知窗口与告示窗口各自创建、各自复用。
+  - 删除“告示优先就丢弃普通通知”的分支：`notify()` 里告示 key 自动转到告示窗口，普通通知照常显示。
+  - `dismiss` / `dismiss_all` / `shutdown` / 屏幕变化 / `_on_action` 全部覆盖两个窗口。
+  - 告示 payload 追加 `prompt: true` 与 `maxWidth: 340`（`PROMPT_MAX_WIDTH`）。
+- `pyisland_toast/app.py`：传入右上角锚点的告示窗口工厂；检查模式日志加上 `prompt=<告示 key>`。
+- `frontend/src/App.vue`：读取 `maxWidth`（内联设置 `--card-max-width`）和 `prompt`；告示卡片（`.card--prompt`）允许标题、正文换行并靠上对齐。
+- `tests/test_toast_manager.py`：按“告示独立窗口”重写，新增告示独立窗口、通知不丢弃、告示互相替换、两个窗口独立关闭、`shutdown` 销毁两个窗口等用例。
+- 文档同步：技术方案 7.3 / 新增 7.5 / 10.1 / 13 的 M3-2 补充二、README（功能、进度表、原理图、结构、已知限制）。
+
+### 已验证
+
+- `compileall` 通过；`unittest` 156 项通过；`npm run build` 成功。
+- 真实窗口实测（主屏可用区域 `(0,0,1536x912)`）：告示窗口 `(1237,40,287x89)`，右边距 12px；通知窗口 `(667,40,201x57)`；两者不重叠，stderr 为空。
+- 真机连发 8 条（`--source winrt --check`）：前 4 条在通知窗口依次替换，第 5 条触发限流后日志为 `shown=prompt:未知应用 visible=1 prompt=prompt:未知应用`——告示弹出时通知窗口仍有内容；stderr 为空。
+
+### 当前实现边界
+
+- 触发限流的那个来源仍受策略约束：告示弹出后进入 60 秒冷却（latch），冷却内该来源不再弹横幅。这是刷屏拦截本身，不是告示遮挡；其他来源不受影响。
+- 告示卡片最大 340px、通知窗口最大 600px：屏幕可用宽度小于约 980px 时两者可能横向重叠，目前没有做避让。
+- 告示窗口同样只有一个实例：不同来源先后触发限流时，后一条告示会顶掉前一条。
 

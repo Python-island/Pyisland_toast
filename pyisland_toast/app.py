@@ -7,6 +7,7 @@ M2 阶段支持三种通知来源：
 - ``demo``：M1 的单条示例通知。
 
 屏幕顶部只有一个通知窗口：新通知到达时直接顶掉旧通知，不会往下堆叠。
+触发同来源刷屏拦截时，告示单独弹在屏幕右上角，不占用通知窗口，也就不会丢弃通知。
 
 M3 起 live 模式默认带系统托盘，可以暂停/继续监听、检查权限、打开通知设置和退出。
 
@@ -32,7 +33,7 @@ from .notify_policy import NotifyPolicy
 from .startup_check import StartupSelfCheck
 from .tray import TrayController
 from .windows.toast_manager import ToastManager
-from .windows.toast_window import ToastWindow
+from .windows.toast_window import ANCHOR_TOP_RIGHT, ToastWindow
 from .windows.webengine_profile import destroy_object, release_profile
 
 DEMO_PAYLOAD = {
@@ -236,11 +237,21 @@ def run_live(app: QApplication, args: argparse.Namespace) -> int:
             debug_bounds=args.debug_bounds,
         )
 
+    def create_prompt_window() -> ToastWindow:
+        """限流告示用右上角窗口：不挡顶部中间的通知，也就不用丢弃通知。"""
+        return ToastWindow(
+            screen_mode=args.screen,
+            dev=args.dev,
+            debug_bounds=args.debug_bounds,
+            anchor=ANCHOR_TOP_RIGHT,
+        )
+
     policy = NotifyPolicy(parent=app)
     manager = ToastManager(
         create_window,
         screen_mode=args.screen,
         policy=policy,
+        prompt_window_factory=create_prompt_window,
     )
 
     policy.doNotDisturbChanged.connect(
@@ -326,10 +337,16 @@ def run_live(app: QApplication, args: argparse.Namespace) -> int:
             lambda count: print(f"baseline={count}")
         )
         manager.shown.connect(
-            lambda key: print(f"shown={key} visible={manager.visible_count}")
+            lambda key: print(
+                f"shown={key} visible={manager.visible_count} "
+                f"prompt={manager.prompt_key}"
+            )
         )
         manager.dismissed.connect(
-            lambda key: print(f"dismissed={key} visible={manager.visible_count}")
+            lambda key: print(
+                f"dismissed={key} visible={manager.visible_count} "
+                f"prompt={manager.prompt_key}"
+            )
         )
         QTimer.singleShot(int(args.check_seconds * 1000), app.quit)
 

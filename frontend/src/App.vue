@@ -1,15 +1,22 @@
 <script setup>
-import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { connectBridge } from './bridge.js'
 
 // 没有应用图标时用 Pyisland 自己的图标（public/img 会被原样拷进 dist）。
 const DEFAULT_ICON = 'img/PyislandLogo.png'
 const CLOSE_ACTION_ID = 'close'
+const DEFAULT_MAX_WIDTH = 560
 
 const stageRef = ref(null)
 const item = ref(null)
 const visible = ref(false)
 const iconFailed = ref(false)
+
+// 告示卡片由 Python 传 maxWidth（右上角窗口要窄一些），普通通知用默认宽度。
+const stageStyle = computed(() => {
+  const width = item.value?.maxWidth || DEFAULT_MAX_WIDTH
+  return { '--card-max-width': `${width}px` }
+})
 
 let bridge = null
 let resizeObserver = null
@@ -99,6 +106,8 @@ async function handlePresent(payload) {
     body: data.body || '',
     icon: data.icon || DEFAULT_ICON,
     actions: normalizeActions(data.actions),
+    prompt: Boolean(data.prompt),
+    maxWidth: Number(data.maxWidth) || 0,
   }
   iconFailed.value = false
   visible.value = true
@@ -146,11 +155,12 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="stageRef" class="stage">
+  <div ref="stageRef" class="stage" :style="stageStyle">
     <Transition name="toast">
       <article
         v-if="item && visible"
         class="card"
+        :class="{ 'card--prompt': item.prompt }"
         role="status"
         aria-live="polite"
         :title="`${item.appName}\n${item.title}${item.body ? `\n${item.body}` : ''}`"
@@ -300,6 +310,17 @@ onBeforeUnmount(() => {
   font-size: 12.5px;
   font-weight: 400;
   line-height: 18px;
+}
+
+/* 告示卡片在右上角，宽度更窄：标题和正文允许换行，图标和关闭按钮靠上对齐。 */
+.card--prompt {
+  align-items: flex-start;
+}
+
+.card--prompt .card__title,
+.card--prompt .card__body {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .card__actions {

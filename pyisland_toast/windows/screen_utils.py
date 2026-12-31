@@ -48,3 +48,27 @@ def top_center_rect(
     y = area.y() + top_margin
 
     return QRect(x, y, clamped_width, clamped_height)
+
+
+def top_right_rect(
+    screen: QScreen,
+    width: int,
+    height: int,
+    top_margin: int = 12,
+    side_margin: int = 12,
+) -> QRect:
+    """返回目标屏幕可用区域右上角的窗口矩形。
+
+    限流告示用这个位置：它不占屏幕顶部中间，也就不会挡住通知横幅。
+    """
+    area = screen.availableGeometry()
+
+    max_width = max(1, area.width() - side_margin * 2)
+    max_height = max(1, area.height() - top_margin * 2)
+    clamped_width = min(max(1, width), max_width)
+    clamped_height = min(max(1, height), max_height)
+
+    x = area.x() + area.width() - side_margin - clamped_width
+    y = area.y() + top_margin
+
+    return QRect(x, y, clamped_width, clamped_height)

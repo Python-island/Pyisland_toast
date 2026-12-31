@@ -470,7 +470,7 @@ Windows 下还可以通过 ctypes 补充扩展样式，例如 `WS_EX_NOACTIVATE`
 Python 最大窗口宽度：600px
 前端卡片最大宽度：560px
 屏幕左右安全边距：12px
-顶部边距：48px（`ToastWindow.TOP_MARGIN`，留出位置避免压住浏览器、IDE 等软件的工具栏）
+顶部边距：40px（`ToastWindow.TOP_MARGIN`，留出位置避免压住浏览器、IDE 等软件的工具栏）
 短文本：按内容收缩
 长文本：M1 先单行省略；M2 再根据通知类型决定是否允许正文换行到 2～3 行
 ```
@@ -486,10 +486,20 @@ M1 为了实现“紧凑长条”，标题和正文都使用单行省略，并�
 - 窗口实例只创建一次，之后一直复用（包括被关闭之后）。
 - 新通知到达时直接 `present()` 替换内容，旧通知立刻消失：不播放离场动画，也不另开窗口往下排。
 - 没有等待队列：同一轮快照里到达多条时，只有最后一条会留在屏幕上。
-- 告示（弹窗次数过多）还在等用户选择时，普通通知不会把它顶掉，直接丢弃。
-- 关闭和自动消失只隐藏窗口，不销毁实例；退出时由 `ToastManager.shutdown()` 立即销毁窗口，再释放共享 profile。
+- 告示（弹窗次数过多）不占用这个窗口：它用 `anchor="top-right"` 另开一个右上角窗口（见 7.5），所以告示等待用户选择期间，通知窗口照常显示新通知，不再丢弃。
+- 关闭和自动消失只隐藏窗口，不销毁实例；退出时由 `ToastManager.shutdown()` 立即销毁两个窗口，再释放共享 profile。
 
 因此 `ToastManager` 不再维护可见列表、等待队列和堆叠偏移，`--max-visible` 参数已删除。
+
+### 7.5 告示窗口：右上角独立窗口（M3-2 补充）
+
+限流告示和通知卡片共用同一个 `ToastWindow` 类，只是锚点不同：
+
+- `screen_utils.top_right_rect()`：按可用区域右上角计算矩形，距右边 `SCREEN_SIDE_MARGIN`（12px）、距顶部 `TOP_MARGIN`。
+- `ToastWindow(anchor="top-right")`：位置走右上角；`anchor="top"`（默认）仍是顶部居中。
+- `ToastManager` 维护两个窗口实例：通知窗口（`_window`）和告示窗口（`_prompt_window`），各自复用、各自独立关闭；`shutdown()` 两个都销毁。
+- 告示 payload 额外带 `prompt: true` 和 `maxWidth: 340`：前端据此把卡片收窄，并允许标题、正文换行（`.card--prompt`），避免右上角窗口过宽压到顶部中间的通知。
+- 同一个来源重复触发时告示原地更新；不同来源触发时换成最新的一条告示（旧告示发 `dismissed`）。
 
 ### 7.4 自动消失时间
 
@@ -637,12 +647,12 @@ uv run python -m pyisland_toast --debug-bounds
 - 托盘新增可勾选的“免打扰”项（`TrayController.doNotDisturbToggled` / `set_do_not_disturb`）。开启后 `NotifyPolicy` 对所有新通知返回 `quiet`：轮询和去重照常进行，只是不弹横幅；托盘提示会显示“免打扰已开启”。
 - 免打扰和静默期间到达的通知**不会补弹**：它们已经进入去重基线，关掉开关后只展示之后新出现的通知。
 - 限流：`notify_policy.py` 按来源分组（`source_key()` 优先应用名，因为无包身份通知的 `app_id` 每条都不同），默认 **10 秒内 5 条** 触发；已有通知的内容更新（`count=False`）不计入，避免进度类通知的频繁更新被误判成刷屏。
-- 触发后：丢弃该条通知，并在这个窗口里直接换成一条 sticky 告示（旧通知立刻消失）——
+- 触发后：丢弃该条通知，并在**右上角另开一个窗口**弹出 sticky 告示（通知窗口保留上一条，不受影响）——
   - 标题：`检测到<来源>弹窗次数过多`
   - 正文：`是否要设为短时间不弹出？`
   - 按钮：`5分钟` / `半小时` / `一小时`（动作 id 为 `mute:5` / `mute:30` / `mute:60`）
-- 告示优先：告示还在等用户选择时，普通通知直接丢弃，不会把告示顶掉（单窗口没有队列，也不补弹）。
-- 告示被直接关掉而没有选时长时，该来源进入 **60 秒冷却**（latch），冷却内不再重复弹告示，到期后恢复正常展示。
+- 告示不挡通知：告示有自己的窗口（见 7.5），等待用户选择期间通知窗口照常显示新通知，不再因为“告示优先”而丢弃。
+- 触发限流的那个来源仍受策略约束：告示弹出后进入 **60 秒冷却**（latch），冷却内该来源的通知不再弹横幅（这是刷屏拦截本身，不是告示遮挡）；其他来源不受影响。
 - 按钮点击链路：Vue `handleAction` → `ToastBridge.user_action(id, action_id)` → `ToastWindow.actionTriggered` → `ToastManager._on_action` → `NotifyPolicy.mute_source(key, minutes)`；非 `mute:` 动作只转发 `actionTriggered` 信号，不改策略。
 - 阈值、窗口和冷却目前是常量（`DEFAULT_BURST_THRESHOLD` / `DEFAULT_BURST_WINDOW_S` / `DEFAULT_BURST_COOLDOWN_S`），还没有接到配置文件。
 
@@ -722,7 +732,8 @@ Windows 后台任务 + Python COM 服务器的打包和注册复杂度较高，�
 - 通知去重：首次基线、新增、重复快照、删除后重建。
 - 尺寸钳制：超长文本、空文本、极小宽度、屏幕宽度不足。
 - 多屏定位：主屏、副屏、负坐标、任务栏在顶部、屏幕缩放变化。
-- 单窗口规则：新通知顶掉旧通知、同 key 原地更新、关闭后窗口复用、告示优先。
+- 单窗口规则：新通知顶掉旧通知、同 key 原地更新、关闭后窗口复用。
+- 告示窗口：告示走右上角独立窗口、告示期间通知不丢弃、两个窗口独立关闭、退出时两个窗口都被销毁。
 
 ### 12.2 集成测试
 
@@ -855,8 +866,16 @@ M3-2 补充（单窗口替换与共享 WebEngine profile）：
 - 新增 `windows/webengine_profile.py`：应用级共享的 off-the-record profile（`NoPersistentCookies` + `NoCache`），窗口只创建 page；提供 `destroy_object()`（用 `shiboken6.delete` 立即销毁）和 `release_profile()`。
 - 修复 Qt WebEngine 警告 `Release of profile requested but WebEnginePage still not deleted`：以前每个窗口各建一个 profile，窗口销毁时 profile 先于 page 被删，每关一个窗口就打一条；现在退出时先 `ToastManager.shutdown()` 立即销毁窗口（连带 page），再在 `main()` 的 `finally` 里释放 profile。
 - `ToastWindow.present()` 复用窗口时重置 `_closed_emitted`；`_on_close_finished()` 只在 `_closing` 为真时关闭，避免迟到的离场回调把刚替换上来的新通知关掉；前端 `handlePresent()` 先 `clearCloseTimer()` 取消上一条遗留的关闭回调。
-- 告示优先：告示还在等用户选择时，普通通知直接丢弃，不会把告示顶掉。
+- 告示优先（**已在下一条补充中改掉**）：当时告示和通知共用一个窗口，告示还在等用户选择时普通通知直接丢弃。
 - 验证：`compileall` 通过；`unittest` 150 项通过；真机连发 8 条，日志为 `shown` → `dismissed` → `shown` …（`visible` 始终不超过 1），告示照常弹出并可点击静默，stderr 不再出现 profile 警告。
+
+M3-2 补充二（告示改到右上角独立窗口）：
+
+- 用户反馈告示挡住通知、还会导致通知被丢弃，于是告示不再占用通知窗口，改成右上角独立窗口（见 7.5）。
+- `screen_utils.top_right_rect()` 新增右上角几何；`ToastWindow` 新增 `anchor` 参数（`top` / `top-right`）；`ToastManager` 新增 `prompt_window_factory` 与告示状态（`prompt_key` / `prompt_visible` / `has_prompt_window`），`dismiss`、`dismiss_all`、`shutdown` 和屏幕变化都同时覆盖两个窗口。
+- 不再丢弃通知：告示等待选择期间，通知窗口照常显示新通知；`notify()` 里“告示优先就丢弃”的分支已删除，告示 key 自动转到告示窗口。
+- 前端：`App.vue` 读取 payload 的 `maxWidth`（告示为 340）和 `prompt`，告示卡片允许标题、正文换行并靠上对齐。
+- 验证：`compileall` 通过；`unittest` 156 项通过；`npm run build` 成功；真实窗口实测告示矩形 `(1237,40,287x89)`、通知矩形 `(667,40,201x57)`，右边距 12px、两者不重叠；真机连发 8 条，日志出现 `shown=prompt:未知应用 visible=1 prompt=prompt:未知应用`（告示弹出时通知窗口仍有内容），stderr 为空。
 
 M3 剩余范围：
 
