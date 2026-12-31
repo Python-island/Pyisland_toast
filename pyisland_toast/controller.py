@@ -51,6 +51,8 @@ class LiveController(QObject):
     accessChecked = Signal(str)
     #: 已经过 ``snapshot_transform`` 处理、即将交给窗口管理器的快照。
     snapshotReceived = Signal(object)
+    #: 删除系统通知的结果，参数为 (native_id, 是否成功)。
+    removeFinished = Signal(int, bool)
 
     def __init__(
         self,
@@ -106,6 +108,7 @@ class LiveController(QObject):
         poller.snapshotReady.connect(self._on_snapshot)
         poller.accessChanged.connect(self._on_access_changed)
         poller.failed.connect(self._on_failed)
+        poller.removeFinished.connect(self.removeFinished)
 
         self._poller = poller
         self._set_state(STATE_STARTING)
@@ -126,6 +129,14 @@ class LiveController(QObject):
         """停止监听并等待线程退出，应用退出前调用。"""
         self._stop_poller(FINAL_STOP_WAIT_MS)
         self._set_state(STATE_STOPPED)
+
+    def request_remove(self, native_id: int) -> None:
+        """请求删除通知中心里的一条通知；结果通过 ``removeFinished`` 发回。"""
+        poller = self._poller
+        if poller is None:
+            self.removeFinished.emit(int(native_id), False)
+            return
+        poller.request_remove(native_id)
 
     def check_access_async(self) -> None:
         """在后台线程查询权限，结果通过 ``accessChecked`` 发回 UI 线程。"""

@@ -5,11 +5,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import unittest
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 from pyisland_toast.notifications.models import FALLBACK_TITLE, UNKNOWN_APP_NAME
+from pyisland_toast.notifications.source import ACCESS_ALLOWED, ACCESS_DENIED
 from pyisland_toast.notifications.winrt_source import (
+    WinRTNotificationSource,
     extract_app,
     extract_texts,
     parse_notification,
@@ -207,6 +211,45 @@ class ParseNotificationTests(unittest.TestCase):
         short = parse_notification(StubNotice(texts=["短"]))
         long = parse_notification(StubNotice(texts=["标题", "正文" * 40]))
         self.assertGreater(long.duration_ms, short.duration_ms)
+
+
+class RemoveNotificationTests(unittest.TestCase):
+    """删除系统通知：只用假 listener，不读取也不删除真实的系统通知。"""
+
+    @staticmethod
+    def _source(status: str, listener) -> WinRTNotificationSource:
+        source = WinRTNotificationSource()
+
+        async def get_access_status() -> str:
+            return status
+
+        source.get_access_status = get_access_status  # type: ignore[method-assign]
+        source._get_listener = lambda: listener  # type: ignore[method-assign]
+        return source
+
+    def test_removes_by_native_id(self) -> None:
+        removed: list[int] = []
+        listener = SimpleNamespace(remove_notification=removed.append)
+        source = self._source(ACCESS_ALLOWED, listener)
+
+        self.assertTrue(asyncio.run(source.remove_notification(7)))
+        self.assertEqual(removed, [7])
+
+    def test_denied_access_does_not_touch_listener(self) -> None:
+        removed: list[int] = []
+        listener = SimpleNamespace(remove_notification=removed.append)
+        source = self._source(ACCESS_DENIED, listener)
+
+        self.assertFalse(asyncio.run(source.remove_notification(7)))
+        self.assertEqual(removed, [])
+
+    def test_listener_error_reports_failure(self) -> None:
+        def boom(_native_id: int) -> None:
+            raise OSError(22, "尚未实现")
+
+        source = self._source(ACCESS_ALLOWED, SimpleNamespace(remove_notification=boom))
+
+        self.assertFalse(asyncio.run(source.remove_notification(7)))
 
 
 if __name__ == "__main__":

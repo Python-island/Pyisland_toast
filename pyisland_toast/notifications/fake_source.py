@@ -43,6 +43,15 @@ class FakeNotificationSource:
                 raise NotificationAccessError(self._status)
             return list(self._items.values())
 
+    async def remove_notification(self, native_id: int) -> bool:
+        """按 ``native_id`` 删除一条通知；找不到时返回 ``False``。"""
+        with self._lock:
+            for key, item in list(self._items.items()):
+                if item.native_id == int(native_id):
+                    del self._items[key]
+                    return True
+        return False
+
     # ---- 测试/演示辅助 ----
 
     def set_status(self, status: str) -> None:

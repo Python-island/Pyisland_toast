@@ -1,6 +1,7 @@
 """ToastManager 单元测试：使用不依赖 WebEngine 的假窗口。
 
-验证基线、单窗口替换（新通知立刻顶掉旧通知）、原地更新、仅隐藏横幅的关闭语义，
+验证基线、单窗口替换（新通知立刻顶掉旧通知）、原地更新、关闭语义
+（``×`` 仅隐藏横幅、``🗑`` 额外请求删除系统通知），
 告示使用独立的右上角窗口（不挡通知、不丢弃通知），
 以及接入通知策略后的免打扰、限流告示和静默按钮。
 """
@@ -129,6 +130,7 @@ class ToastManagerTests(unittest.TestCase):
         self.close_log: list[str] = []
         self.shown: list[str] = []
         self.dismissed: list[str] = []
+        self.remove_requests: list[tuple[str, int]] = []
         self.manager = ToastManager(
             self._factory,
             screen_mode="primary",
@@ -136,6 +138,9 @@ class ToastManagerTests(unittest.TestCase):
         )
         self.manager.shown.connect(self.shown.append)
         self.manager.dismissed.connect(self.dismissed.append)
+        self.manager.removeRequested.connect(
+            lambda key, native_id: self.remove_requests.append((key, native_id))
+        )
 
     def _factory(self) -> FakeWindow:
         window = FakeWindow(close_log=self.close_log)
@@ -293,6 +298,55 @@ class ToastManagerTests(unittest.TestCase):
 
         self.assertEqual(self.manager.visible_count, 0)
         self.assertEqual(self.dismissed, [make_item(1).key])
+
+    # ---- 删除系统通知 ----
+
+    def test_remove_action_requests_system_removal(self) -> None:
+        item = make_item(1)
+        self.manager.notify(item)
+
+        self.windows[0].click_action("remove", item.key)
+
+        self.assertEqual(self.remove_requests, [(item.key, 1)])
+
+    def test_hide_action_never_requests_system_removal(self) -> None:
+        item = make_item(1)
+        self.manager.notify(item)
+
+        self.windows[0].click_action("close", item.key)
+        self.windows[0].request_dismiss()
+
+        self.assertEqual(self.remove_requests, [])
+        self.assertEqual(self.manager.visible_count, 0)
+
+    def test_remove_action_for_stale_key_is_ignored(self) -> None:
+        self.manager.notify(make_item(1))
+
+        self.windows[0].click_action("remove", make_item(2).key)
+
+        self.assertEqual(self.remove_requests, [])
+
+    def test_remove_action_on_prompt_is_ignored(self) -> None:
+        self.manager.show_prompt("app", "测试应用", 5)
+
+        self.prompt_windows[0].click_action("remove", f"{PROMPT_KEY_PREFIX}app")
+
+        self.assertEqual(self.remove_requests, [])
+
+    def test_payload_can_remove_flag(self) -> None:
+        self.manager.notify(make_item(1))
+        self.assertTrue(self.windows[0].payload["canRemove"])
+
+        self.manager.show_prompt("app", "测试应用", 5)
+        self.assertFalse(self.prompt_windows[0].payload["canRemove"])
+
+    def test_privacy_payload_keeps_can_remove(self) -> None:
+        self.manager.set_privacy_mode(True)
+        self.manager.notify(make_item(1))
+
+        payload = self.windows[0].payload
+        self.assertEqual(payload["title"], PRIVACY_TITLE)
+        self.assertTrue(payload["canRemove"])
 
     # ---- 告示窗口（右上角，独立于通知窗口） ----
 

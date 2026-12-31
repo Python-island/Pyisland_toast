@@ -21,7 +21,7 @@ from PySide6.QtGui import QGuiApplication, QScreen
 
 from ..icons import icon_data_url
 from ..notifications.dedupe import NotificationTracker, SnapshotDiff
-from ..notifications.models import AppInfo, NotificationItem
+from ..notifications.models import REMOVE_ACTION_ID, AppInfo, NotificationItem
 from ..notify_policy import DECISION_SHOW, MUTE_CHOICES, NotifyPolicy
 from .screen_utils import choose_screen
 from .webengine_profile import destroy_object
@@ -70,8 +70,10 @@ class ManagedWindow(Protocol):
 class ToastManager(QObject):
     """把通知快照转换成屏幕顶部的单条横幅，告示单独放在右上角。
 
-    关闭横幅只隐藏我们自己的窗口，不调用 WinRT 删除接口；
-    “隐藏横幅”和“删除系统通知”保持为两个独立动作。
+    关闭语义有两种，都由卡片上的按钮触发：
+    ``×`` 只隐藏我们自己的横幅，不碰系统通知；
+    ``🗑`` 先隐藏横幅，再通过 ``removeRequested`` 请求控制器把这条通知从
+    通知中心删掉。删除由通知源完成，失败时只记日志，不重新弹窗。
     """
 
     shown = Signal(str)
@@ -79,6 +81,8 @@ class ToastManager(QObject):
     baselineEstablished = Signal(int)
     #: 卡片上的按钮被点击，参数为 (横幅 key, 动作 id)。
     actionTriggered = Signal(str, str)
+    #: 用户要求删除系统通知，参数为 (横幅 key, WinRT native_id)。
+    removeRequested = Signal(str, int)
 
     def __init__(
         self,
@@ -360,6 +364,7 @@ class ToastManager(QObject):
             "duration": payload.get("duration"),
             "sticky": item.sticky,
             "actions": [],
+            "canRemove": item.native_id >= 0,
         }
 
     def _present_prompt(self, item: NotificationItem) -> None:
@@ -426,6 +431,10 @@ class ToastManager(QObject):
         key = notification_id or (self._current_key or self._prompt_key or "")
         self.actionTriggered.emit(key, action_id)
 
+        if action_id == REMOVE_ACTION_ID:
+            self._request_remove(key)
+            return
+
         if not _is_prompt_key(key):
             return
 
@@ -441,6 +450,20 @@ class ToastManager(QObject):
 
         if self._policy is not None:
             self._policy.mute_source(source, minutes)
+
+    def _request_remove(self, key: str) -> None:
+        """把“删除系统通知”的请求交给控制器；只对真实通知有效。"""
+        if _is_prompt_key(key):
+            return
+
+        item = self._current_item if self._visible and self._current_key == key else None
+        if item is None:
+            logger.info("删除请求对应的通知已经不在窗口里，忽略：%s", key)
+            return
+        if item.native_id < 0:
+            return
+
+        self.removeRequested.emit(key, item.native_id)
 
     def _on_window_closed(self) -> None:
         """通知窗口被关闭（用户点关闭、自动消失或兜底关闭）。窗口实例保留，下次复用。"""

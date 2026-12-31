@@ -69,6 +69,12 @@ class NotificationItemTests(unittest.TestCase):
         self.assertEqual(payload["duration"], 6000)
         self.assertTrue(payload["sticky"])
         self.assertEqual(payload["actions"], [{"id": "close", "label": "关闭"}])
+        self.assertTrue(payload["canRemove"])
+
+    def test_payload_can_remove_only_for_real_notifications(self) -> None:
+        self.assertTrue(make_item(native_id=42).to_payload()["canRemove"])
+        # 本地生成的告示没有对应的系统通知，不允许删除。
+        self.assertFalse(make_item(native_id=-1).to_payload()["canRemove"])
 
     def test_payload_uses_fallbacks_for_empty_text(self) -> None:
         payload = make_item(

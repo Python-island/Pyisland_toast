@@ -38,3 +38,10 @@ class NotificationSource(Protocol):
 
     async def fetch_snapshot(self) -> list[NotificationItem]:
         """读取当前通知中心里的全部 Toast 通知。"""
+
+    async def remove_notification(self, native_id: int) -> bool:
+        """从通知中心删除一条通知，成功返回 ``True``。
+
+        这是“删除系统通知”，和隐藏我们自己的横幅是两件事；
+        删除失败（没有权限、通知已经不在）时返回 ``False``，不抛异常。
+        """

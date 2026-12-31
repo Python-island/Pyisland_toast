@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import unittest
 
@@ -232,6 +233,32 @@ class LiveControllerTests(unittest.TestCase):
         self.assertTrue(run_until(lambda: len(self.manager.snapshots) >= 1))
         self.assertEqual(len(self.manager.snapshots[0]), 1)
         self.assertEqual(self.manager.snapshots[0][0].native_id, 0)
+
+    # ---- 删除系统通知 ----
+
+    def test_request_remove_deletes_notification_from_source(self) -> None:
+        self._start_and_wait()
+        self.source.push(make_item(7))
+        results: list[tuple[int, bool]] = []
+        self.controller.removeFinished.connect(
+            lambda native_id, ok: results.append((native_id, ok))
+        )
+
+        self.controller.request_remove(7)
+
+        self.assertTrue(run_until(lambda: bool(results)))
+        self.assertEqual(results, [(7, True)])
+        self.assertEqual(asyncio.run(self.source.fetch_snapshot()), [])
+
+    def test_request_remove_without_poller_reports_failure(self) -> None:
+        results: list[tuple[int, bool]] = []
+        self.controller.removeFinished.connect(
+            lambda native_id, ok: results.append((native_id, ok))
+        )
+
+        self.controller.request_remove(7)
+
+        self.assertEqual(results, [(7, False)])
 
 
 class TrayTextTests(unittest.TestCase):

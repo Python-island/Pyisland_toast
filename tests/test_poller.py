@@ -88,6 +88,16 @@ class FakeNotificationSourceTests(unittest.TestCase):
         source.set_status(ACCESS_ALLOWED)
         self.assertEqual(asyncio.run(source.fetch_snapshot()), [])
 
+    def test_remove_notification_by_native_id(self) -> None:
+        source = FakeNotificationSource([make_item(1), make_item(2)])
+
+        self.assertTrue(asyncio.run(source.remove_notification(1)))
+        remaining = asyncio.run(source.fetch_snapshot())
+        self.assertEqual([item.native_id for item in remaining], [2])
+
+        # 已经删掉的通知再删一次：返回失败，不抛异常。
+        self.assertFalse(asyncio.run(source.remove_notification(1)))
+
 
 class NotificationPollThreadTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -158,6 +168,70 @@ class NotificationPollThreadTests(unittest.TestCase):
 
         poller.request_stop()
         self.assertTrue(run_until(lambda: poller.isFinished(), timeout_ms=3000))
+
+    # ---- 删除系统通知 ----
+
+    def _collect_removals(self, poller: NotificationPollThread) -> list[tuple[int, bool]]:
+        results: list[tuple[int, bool]] = []
+        poller.removeFinished.connect(
+            lambda native_id, ok: results.append((native_id, ok))
+        )
+        return results
+
+    def test_request_remove_deletes_notification_from_source(self) -> None:
+        poller = self._start()
+        self.assertTrue(run_until(lambda: len(self.snapshots) >= 1))
+        self.source.push(make_item(7))
+        results = self._collect_removals(poller)
+
+        poller.request_remove(7)
+
+        self.assertTrue(run_until(lambda: bool(results)))
+        self.assertEqual(results, [(7, True)])
+        self.assertEqual(asyncio.run(self.source.fetch_snapshot()), [])
+
+    def test_request_remove_reports_failure_for_unknown_id(self) -> None:
+        poller = self._start()
+        self.assertTrue(run_until(lambda: len(self.snapshots) >= 1))
+        results = self._collect_removals(poller)
+
+        poller.request_remove(999)
+
+        self.assertTrue(run_until(lambda: bool(results)))
+        self.assertEqual(results, [(999, False)])
+
+    def test_request_remove_without_running_thread_reports_failure(self) -> None:
+        poller = NotificationPollThread(self.source, interval=0.5)
+        results = self._collect_removals(poller)
+
+        poller.request_remove(7)
+
+        self.assertEqual(results, [(7, False)])
+
+    def test_source_without_remove_support_reports_failure(self) -> None:
+        class ReadOnlySource:
+            async def get_access_status(self) -> str:
+                return ACCESS_ALLOWED
+
+            async def request_access(self) -> str:
+                return ACCESS_ALLOWED
+
+            async def fetch_snapshot(self) -> list[NotificationItem]:
+                return []
+
+        poller = NotificationPollThread(ReadOnlySource(), interval=0.5)
+        self.addCleanup(self._stop, poller)
+        snapshots: list[object] = []
+        poller.snapshotReady.connect(snapshots.append)
+        results = self._collect_removals(poller)
+        poller.start()
+        # 等线程内的事件循环就绪，否则删除请求会因为线程没起来直接失败。
+        self.assertTrue(run_until(lambda: bool(snapshots)))
+
+        poller.request_remove(7)
+
+        self.assertTrue(run_until(lambda: bool(results)))
+        self.assertEqual(results, [(7, False)])
 
 
 if __name__ == "__main__":

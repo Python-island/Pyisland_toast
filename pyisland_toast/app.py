@@ -15,6 +15,9 @@ M3-3 起读取本地 JSON 配置（``%APPDATA%\\PyislandToast\\config.json``）�
 屏幕来源、隐私模式、忽略应用、总开关，以及免打扰、限流参数和临时静默都会持久化；
 托盘里的“重新加载配置”会重新读文件并立即应用。
 
+M3-4 起卡片右侧有两个按钮：``×`` 只隐藏横幅，``🗑`` 隐藏横幅并请求把这条通知
+从通知中心删除；删除结果只打印 ``[remove] native_id=…``，不记录标题和正文。
+
 真实源（``winrt``）启动后会在通知基线建立时发一条“Pytoast正在运行”，
 并确认自己的通知源能读回它（启动自检）；``--no-startup-toast`` 可关闭。
 """
@@ -375,6 +378,18 @@ def run_live(
     )
     controller.statusChanged.connect(print_status)
     app.aboutToQuit.connect(controller.stop)
+
+    # 卡片上的“删除”按钮：先隐藏横幅，再把这条通知从通知中心删掉。
+    # 日志只记 native_id，不记标题和正文。
+    manager.removeRequested.connect(
+        lambda _key, native_id: controller.request_remove(native_id)
+    )
+    controller.removeFinished.connect(
+        lambda native_id, ok: print(
+            f"[remove] native_id={native_id} "
+            + ("已从通知中心删除" if ok else "删除失败")
+        )
+    )
 
     if selfcheck is not None:
         app.aboutToQuit.connect(selfcheck.cancel)

@@ -208,8 +208,8 @@ async def read_logo_data_url(
 class WinRTNotificationSource:
     """读取 Windows 通知中心里的 Toast 通知。
 
-    只做读取：不在这里删除系统通知，“隐藏横幅”和“删除系统通知”
-    必须保持为两个独立动作。
+    默认只读取；只有显式调用 ``remove_notification`` 时才删除系统通知，
+    “隐藏横幅”和“删除系统通知”保持为两个独立动作。
     """
 
     def __init__(
@@ -286,6 +286,26 @@ class WinRTNotificationSource:
                 logger.debug("解析单条通知失败，已跳过", exc_info=True)
 
         return items
+
+    # ---- 删除 ----
+
+    async def remove_notification(self, native_id: int) -> bool:
+        """从通知中心删除一条通知；成功返回 ``True``。
+
+        ``UserNotificationListener.remove_notification`` 是同步调用，
+        通知已经不在或没有权限时返回 ``False``，不会抛给调用方。
+        """
+        status = await self.get_access_status()
+        if status != ACCESS_ALLOWED:
+            logger.warning("没有通知读取权限（%s），无法删除通知", status)
+            return False
+
+        try:
+            self._get_listener().remove_notification(int(native_id))
+        except Exception:  # noqa: BLE001 - 删除失败不影响主流程
+            logger.debug("删除系统通知失败：native_id=%s", native_id, exc_info=True)
+            return False
+        return True
 
     async def _icon_for(self, identity: AppIdentity) -> str | None:
         """按 app_id 缓存图标 Data URL；失败最多重试若干次。"""

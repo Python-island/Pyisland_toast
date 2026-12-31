@@ -28,6 +28,8 @@ class NotificationPollThread(QThread):
     snapshotReady = Signal(object)  # list[NotificationItem]
     accessChanged = Signal(str)  # ALLOWED / DENIED / UNSPECIFIED
     failed = Signal(str)  # 面向用户的状态说明，不包含通知正文
+    #: 删除系统通知的结果，参数为 (native_id, 是否成功)。
+    removeFinished = Signal(int, bool)
     stopped = Signal()
 
     def __init__(
@@ -62,6 +64,25 @@ class NotificationPollThread(QThread):
         except RuntimeError:
             # 事件循环已经关闭，线程会自然结束。
             pass
+
+    def request_remove(self, native_id: int) -> None:
+        """请求删除通知中心里的一条通知；线程安全，可从 UI 线程调用。
+
+        结果通过 ``removeFinished`` 发回；线程没在跑时直接报告失败。
+        """
+        target = int(native_id)
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            self.removeFinished.emit(target, False)
+            return
+
+        coro = self._remove(target)
+        try:
+            asyncio.run_coroutine_threadsafe(coro, loop)
+        except RuntimeError:
+            # 事件循环已经关闭，线程会自然结束。
+            coro.close()
+            self.removeFinished.emit(target, False)
 
     # ---- QThread ----
 
@@ -129,3 +150,14 @@ class NotificationPollThread(QThread):
         except asyncio.TimeoutError:
             return
         wakeup.clear()
+
+    async def _remove(self, native_id: int) -> None:
+        """在线程内的事件循环里删除一条系统通知，并把结果发回 UI 线程。"""
+        remove = getattr(self._source, "remove_notification", None)
+        ok = False
+        if callable(remove):
+            try:
+                ok = bool(await remove(native_id))
+            except Exception:  # noqa: BLE001 - 删除失败不影响轮询
+                logger.debug("删除系统通知失败：native_id=%s", native_id, exc_info=True)
+        self.removeFinished.emit(native_id, ok)

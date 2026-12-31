@@ -19,6 +19,9 @@ UNKNOWN_APP_NAME = "未知应用"
 CLOSE_ACTION_ID = "close"
 CLOSE_ACTION_LABEL = "关闭"
 
+#: 卡片上“删除系统通知”按钮的动作 id：隐藏横幅并从通知中心删除该条通知。
+REMOVE_ACTION_ID = "remove"
+
 
 def make_key(app_id: str, native_id: int, creation_time: str) -> str:
     """生成稳定去重键：``app_id + native_id + creation_time``。
@@ -114,4 +117,6 @@ class NotificationItem:
             "duration": self.duration_ms,
             "sticky": self.sticky,
             "actions": actions,
+            #: 只有真实通知（native_id >= 0）才允许从通知中心删除；告示是本地生成的。
+            "canRemove": self.native_id >= 0,
         }
