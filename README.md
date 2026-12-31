@@ -9,6 +9,7 @@
 
 - 读取 Windows 通知中心的真实 Toast，在屏幕顶部弹出横幅（默认跟随鼠标所在屏幕）。
 - 只有一个顶部窗口：新通知到达时立刻顶掉旧通知，不往下堆叠，也没有等待队列。
+- 卡片右侧两个按钮：`×` 只隐藏横幅，`🗑` 隐藏并把这条通知从通知中心删掉；标题行右侧显示通知到达时间。
 - 托盘菜单：状态、暂停/继续监听、免打扰开关、重新加载配置、检查通知权限、打开通知设置、退出。
 - 同来源刷屏拦截：10 秒内同一来源满 5 条就直接打断，并在**屏幕右上角**弹出告示“检测到 xxx 弹窗次数过多，是否要设为短时间不弹出”，可选 5分钟 / 半小时 / 一小时。告示有自己的窗口，不挡顶部通知，等待选择期间通知照常显示、不再丢弃（触发限流的那个来源在 60 秒冷却内不再弹横幅）。
 - 本地配置（`%APPDATA%\PyislandToast\config.json`）：总开关、屏幕来源、隐私模式、忽略应用、免打扰和临时静默都会保存，重启后继续生效；改完文件在托盘点“重新加载配置”即可应用。
@@ -30,8 +31,8 @@
 | M3-2 补充 | 单窗口替换（新通知顶掉旧通知）、应用级共享 WebEngine profile | 已完成 |
 | M3-2 补充二 | 告示改到右上角独立窗口，不再挡通知、不再丢弃通知 | 已完成 |
 | M3-3 | 本地 JSON 配置（总开关、屏幕来源、隐私模式、忽略应用、免打扰与静默持久化） | 已完成 |
-| M3-4 | “仅隐藏”和“删除系统通知”两种关闭语义 | 未开始 |
-| M3-5 | 前端拆分与时间戳显示 | 未开始 |
+| M3-4 | “仅隐藏”和“删除系统通知”两种关闭语义 | 已完成 |
+| M3-5 | 前端拆分与时间戳显示 | 已完成 |
 | M4 | 打包与分发 | 未开始 |
 | M5 | 动画、主题跟随、全屏免打扰等体验优化 | 未开始 |
 
@@ -75,7 +76,7 @@ uv run python -m pyisland_toast
 | `uv run python -m pyisland_toast --source demo` | 只显示一条内置示例卡片（M1 行为） |
 | `uv run python -m pyisland_toast --dev` | 加载 Vite 开发服务器，需要先在 `frontend/` 里 `npm run dev` |
 | `uv run python -m pyisland_toast --source fake --check --check-seconds 12` | 自动化检查：打印关键事件后自动退出，不显示托盘 |
-| `uv run python -m unittest discover -s tests` | 运行全部单元测试（当前 208 项） |
+| `uv run python -m unittest discover -s tests` | 运行全部单元测试（当前 225 项） |
 | `uv run python scripts/send_test_toast.py` | 用 win11toast 发几条真实测试通知 |
 | `uv run python scripts/check_winrt_notifications.py` | WinRT 通知读取能力诊断（权限、数量、持续监听） |
 
@@ -148,11 +149,11 @@ WinRT UserNotificationListener
         │
         ▼
   ToastWindow：QWebEngine + QWebChannel + Vue 卡片，上报尺寸后窗口按内容收缩
-        │  按钮点击 → user_action → 策略静默来源
+        │  按钮点击 → user_action → 告示按钮静默来源 / 🗑 请求删除系统通知
 ```
 
 - 读取和发送是两条独立链路：读取只走 PyWinRT，发送（启动自检、测试脚本）用 win11toast。
-- 关闭横幅只隐藏自己的窗口，不调用 WinRT 删除接口；“隐藏横幅”和“删除系统通知”保持为两个独立动作。
+- 关闭有两个按钮：`×` 只隐藏自己的窗口（`user_close`），`🗑` 先隐藏横幅，再经 `removeRequested` → 控制器 → 轮询线程 → 通知源把这条通知从通知中心删掉（`user_action(id, "remove")`）；删除失败只记日志，不重新弹窗。
 - 窗口实例只创建一次并一直复用，关闭后下次通知继续用它；整个应用共用一个 off-the-record WebEngine profile，退出时先销毁窗口再释放 profile。
 - 通知窗口固定在屏幕顶部居中，告示窗口固定在右上角（距右边 12px），两者互不遮挡、各自独立关闭。
 - 免打扰和临时静默只拦“弹横幅”这一步：轮询和去重照常进行，所以期间到达的通知不会补弹。
@@ -183,6 +184,9 @@ Pyisland_toast/
 │  ├─ notifications/     # 模型、去重、通知源（WinRT / 假源）、轮询线程
 │  └─ windows/           # 顶部通知窗口、右上角告示窗口、单窗口管理、共享 WebEngine profile、屏幕选择、Win32 细节
 ├─ frontend/             # Vue 3 + Vite 卡片前端（dist 不入库）
+│  ├─ src/components/    # NotificationCard.vue：单条卡片
+│  ├─ src/composables/   # useCardSize.js：尺寸上报
+│  ├─ src/styles/        # theme.css：主题变量与进出场动画
 │  └─ public/img/        # PyislandLogo.png / PyislandLogo.ico
 └─ tests/                # 标准库 unittest
 ```
@@ -190,7 +194,7 @@ Pyisland_toast/
 ## 已知限制
 
 - **无包身份进程发出的通知读不到应用信息**：这类通知（包括本程序用 win11toast 发的）连 `app_info` 都会抛 `OSError(22, '尚未实现')`，只能显示“未知应用”和默认图标。启动自检通知已在内部重新标记为 `Pyisland Toast`，其他应用的通知不做改写；应用名和图标的正确显示仍需用微信等真实应用验证。
-- **关闭横幅不会删除系统通知**：通知中心的记录还在，需要在系统里手动清除。
+- **只有 🗑 才会删系统通知**：`×` 只是隐藏横幅，通知中心的记录还在；`🗑` 删除失败（例如通知已经被系统清掉）时横幅照样隐藏，只在控制台记一行 `[remove] … 删除失败`，不会重新弹窗。本地生成的告示卡片没有删除按钮。
 - **同一时间只显示最新一条**：没有队列和堆叠，同时到达多条时只有最后一条会留在屏幕上；告示在右上角独立窗口，不会顶掉通知。
 - **触发限流的来源有 60 秒冷却**：告示弹出后，该来源在冷却期内不再弹横幅（其他来源不受影响）；冷却结束或点按钮静默后按新通知继续。
 - **免打扰和静默期间的通知不会补弹**：它们已经被记入去重基线，关掉开关后只展示之后新出现的通知。

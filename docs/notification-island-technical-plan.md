@@ -178,7 +178,10 @@ Pyisland_toast/
       ├─ main.js
       ├─ App.vue
       ├─ bridge.js
-      └─ style.css
+      ├─ style.css
+      ├─ components/NotificationCard.vue
+      ├─ composables/useCardSize.js
+      └─ styles/theme.css
 ```
 
 M2 已落地的模块：
@@ -222,6 +225,21 @@ M3-3 已落地的模块：
 ```text
 pyisland_toast/
 └─ config.py  # AppConfig、配置路径解析、读写与摘要
+```
+
+M3-4 / M3-5 已落地的模块：
+
+```text
+pyisland_toast/
+├─ notifications/source.py        # 协议新增 remove_notification(native_id)
+├─ notifications/winrt_source.py  # UserNotificationListener.remove_notification
+├─ notifications/poller.py        # request_remove / removeFinished
+└─ controller.py                  # request_remove / removeFinished 转发
+
+frontend/src/
+├─ components/NotificationCard.vue  # 单条卡片（时间戳 + 右侧两个按钮）
+├─ composables/useCardSize.js       # ResizeObserver + 尺寸上报
+└─ styles/theme.css                 # 主题变量与进出场过渡
 ```
 
 M3 后续按需要新增，而不是一次性创建空模块：
@@ -285,6 +303,7 @@ app_id + native_id + creation_time
   "timestamp": "14:30",
   "duration": 5000,
   "sticky": false,
+  "canRemove": true,
   "actions": [
     { "id": "close", "label": "关闭" }
   ]
@@ -304,6 +323,7 @@ class ToastBridge(QObject):
     sizeChanged = Signal(float, float)
     userCloseRequested = Signal()
     closeFinishedRequested = Signal()
+    userActionRequested = Signal(str, str)  # 卡片按钮：通知 id + 动作 id
 
     @Slot()
     def frontend_ready(self) -> None: ...
@@ -316,9 +336,12 @@ class ToastBridge(QObject):
 
     @Slot()
     def close_finished(self) -> None: ...
+
+    @Slot(str, str)
+    def user_action(self, notification_id: str, action_id: str) -> None: ...
 ```
 
-M2 接入真实通知时，再增加带通知 ID 的动作接口，例如 `user_action(notification_id: str, action_id: str)`。不要让关闭按钮直接调用 WinRT 删除 API；“隐藏横幅”和“删除系统通知”需要是两个明确动作。
+M2 起已提供带通知 ID 的动作接口 `user_action(notification_id: str, action_id: str)`（M3-2 就位）。M3-4 起 payload 增加 `canRemove`（真实通知为 `true`，本地告示为 `false`），前端据此决定是否显示“隐藏并从通知中心删除”按钮，动作 id 固定为 `remove`。不要让关闭按钮直接调用 WinRT 删除 API：“隐藏横幅”走 `user_close()`，“删除系统通知”走 `user_action(id, "remove")`，两者是两个明确动作。
 
 ### 5.3 Vue 上报尺寸
 
@@ -411,6 +434,8 @@ notifications = await listener.get_notifications_async(NotificationKinds.TOAST)
 1. **仅隐藏我们的顶部横幅**：不调用系统删除 API，Windows 通知中心仍保留该通知。
 2. **删除系统通知**：调用 `RemoveNotification(native_id)`，通知中心中的对应记录也会消失。
 3. **清空全部通知**：`ClearNotifications()` 风险很大，会删除其他应用的所有通知，不建议放在普通按钮上。
+
+M3-4 已落地前两种：卡片右侧并排两个按钮，× 只隐藏横幅，🗑 先隐藏横幅再请求删除系统通知。删除请求经 `ToastManager.removeRequested(key, native_id)` → `LiveController.request_remove(native_id)` → `NotificationPollThread.request_remove()`（`asyncio.run_coroutine_threadsafe` 投递到线程内事件循环）→ 通知源 `remove_notification(native_id)`，结果由 `removeFinished(native_id, ok)` 回到 UI 线程；删除失败只记日志，不重新弹窗。第三种仍然不做。
 
 ---
 
@@ -588,13 +613,15 @@ screen.availableGeometry()
 
 ### 9.2 组件边界
 
-M1 为了快速验证闭环，卡片模板、主题变量和尺寸上报都放在 `App.vue` 中，`bridge.js` 只负责 QWebChannel 连接。M2 接入多通知前再拆分为：
+M1 为了快速验证闭环，卡片模板、主题变量和尺寸上报都放在 `App.vue` 中。M3-5 已完成拆分：`App.vue` 只保留桥接、当前通知状态、关闭计时和 payload 规范化，`bridge.js` 只负责 QWebChannel 连接：
 
 - `components/NotificationCard.vue`：单条卡片。
 - `composables/useCardSize.js`：ResizeObserver 和尺寸上报。
 - `styles/theme.css`：颜色、圆角、浅色/深色变量（阴影已移除）。
 
 暂时不需要复杂的前端状态管理库。每个原生窗口只展示一条通知，Vue 内部只维护当前卡片和退场状态。
+
+M3-5 同时在标题行右侧显示通知到达时间（`HH:MM`；告示卡片不显示，隐私模式仍显示），并把卡片右侧按钮改成并排两个（× 仅隐藏、🗑 隐藏并删除系统通知）。浏览器预览时在地址后加 `?prompt=1` 可以预览告示卡片。
 
 当前深浅色通过 `@media (prefers-color-scheme: dark)` 跟随系统。若实测 Windows 切换主题后 WebEngine 不实时响应，再由 Python 监听 `QGuiApplication.styleHints().colorScheme()`，通过信号或 `runJavaScript()` 给 `document.body` 设置 `data-theme`。
 
@@ -774,6 +801,7 @@ Windows 后台任务 + Python COM 服务器的打包和注册复杂度较高，�
 - 全屏视频、全屏游戏、锁屏、远程桌面。
 - 微信、QQ、邮件、系统通知等不同 Toast 模板。
 - 通知中心权限允许、拒绝、撤销、重新授权。
+- 本轮（M3-4 / M3-5）未覆盖该矩阵，只做了单屏 1920×1200、125% 缩放下的删除链路与卡片按钮实测。
 
 ---
 
@@ -907,12 +935,32 @@ M3-3 已完成（本地 JSON 配置与状态持久化）：
 - 测试：新增 `tests/test_config.py`（默认值、`from_dict` 校验、读写往返、路径解析、`describe`、`apply_config`、回写往返），`tests/test_notify_policy.py` 增加总开关/忽略应用/静默持久化/限流参数测试，`tests/test_toast_manager.py` 增加隐私模式与屏幕策略下发测试，`tests/test_controller.py` 增加“重新加载配置”信号测试；全套 208 项通过。
 - 真机验证：默认路径首次运行创建 `%APPDATA%\PyislandToast\config.json` 并打印摘要；临时配置（隐私模式 + 忽略“微信” + `displayScreen=primary`）下跑 `--source fake`，5 条假通知只 `shown` 4 条，微信被忽略，配置文件哈希不变（无多余写盘），stderr 为空；临时配置里预置未到期的 `mutedSources` 后跑 `--source winrt`，摘要显示 `静默=1`，连发 3 条通知均未 `shown`。
 
-M3 剩余范围：
+M3-4 已完成（两种关闭语义：仅隐藏 / 删除系统通知）：
 
-- 支持“仅隐藏”和“删除系统通知”两种关闭行为（动作接口 `user_action` 已在 M3-2 就位）。
+- `notifications/models.py`：新增 `REMOVE_ACTION_ID = "remove"`，`to_payload()` 增加 `canRemove`（`native_id >= 0` 为真，本地告示为假）。
+- `notifications/source.py`：`NotificationSource` 协议新增 `remove_notification(native_id) -> bool`；`winrt_source.py` 用 `UserNotificationListener.remove_notification` 实现（先查权限，失败返回 `False` 不抛异常）；`fake_source.py` 按 `native_id` 删除。
+- `notifications/poller.py`：新增 `removeFinished(int, bool)` 信号与线程安全的 `request_remove()`；线程未运行或事件循环已关闭时直接回报失败，通知源不支持删除时也回报失败。
+- `controller.py`：`LiveController.request_remove()` 与 `removeFinished` 转发；`app.py` 把 `manager.removeRequested` 接到 `controller.request_remove`，并打印不含正文的 `[remove] native_id=… 已从通知中心删除/删除失败`。
+- `windows/toast_manager.py`：新增 `removeRequested(key, native_id)` 信号；点击 `remove` 时按当前显示的通知取 `native_id`，告示、已不在窗口里的 key 和 `native_id < 0` 都不发请求；隐私模式 payload 同步带 `canRemove`。
+- 前端：卡片右侧并排两个按钮，× 只隐藏横幅，🗑 隐藏并从通知中心删除。
+- 测试：新增 17 项（模型 `canRemove`、假源按 id 删除、轮询线程删除成功 / 失败 / 未运行 / 源不支持、控制器转发、管理器 `removeRequested` 与隐私模式 `canRemove`、WinRT 删除的假 listener 测试），全套 225 项通过。
+- 真机验证：用 win11toast 发一条测试通知，读到 `native_id` 后调用 `remove_notification` 返回 `True`，再次快照已不存在；真实窗口 + 真实前端点击 🗑，日志依次出现 `[action] … -> remove`、`[removeRequested]`、`[removeFinished] ok=True`，假源里的通知被删掉；点击 × 后假源里的通知仍在。
+
+M3-5 已完成（前端拆分与时间戳）：
+
+- `frontend/src/components/NotificationCard.vue`：单条卡片（图标、标题行、时间戳、正文、动作按钮、右侧两个按钮），只负责展示和把点击冒泡给 `App.vue`。
+- `frontend/src/composables/useCardSize.js`：ResizeObserver + `requestAnimationFrame` 的尺寸上报。
+- `frontend/src/styles/theme.css`：深浅色主题变量与进出场过渡动画，在 `main.js` 里全局引入。
+- `frontend/src/App.vue`：只保留桥接、当前通知状态、关闭计时和 payload 规范化；浏览器预览加 `?prompt=1` 可预览告示卡片。
+- 时间戳显示在标题行右侧（`HH:MM`），告示卡片不显示，隐私模式仍显示。
+- 验证：`npm run build` 成功；真实窗口实测卡片同时存在 `remove` / `close` 两个按钮，时间戳文本与通知创建时间一致。
+
+M3 剩余范围（按用户要求延后）：
+
+- 托盘里的“解除静默”入口、忽略应用选择界面和总开关（目前靠手改 JSON 后重载）。
 - 可选：打开来源应用、复制验证码等自定义动作。
-- 托盘里的“解除静默”入口与忽略应用选择界面（目前靠手改 JSON 后重载）。
 - 配置重载只影响之后展示的通知，已显示的卡片不会按新隐私模式改写。
+- 12.3 真机矩阵本轮未覆盖，记为待办。
 
 ### M4：打包与分发
 
@@ -970,6 +1018,8 @@ git branch backup/before-rewrite 9e61fcd
 
 M0/M1 在提交 `87c03c1` 中完成，文档更新在 `a70c8e8`，两者都已推送到 `origin/main`。
 
+M3-1 至 M3-3 已提交并推送（最新为 `878c019`）；M3-4 / M3-5 已实现并提交。
+
 M2 已按下面顺序完成，每一步都能单独验证：
 
 1. `notifications/models.py` + `notifications/dedupe.py` 纯函数，用假数据验证首次基线、新增、重复快照和删除后重建。
@@ -984,9 +1034,9 @@ M3 建议顺序：
 3. 托盘免打扰 + 同来源刷屏拦截与告示 + `user_action` 动作接口。（已完成，见 `notify_policy.py` / `icons.py`）
 4. 单窗口替换 + 应用级共享 WebEngine profile。（已完成，见 7.3 与 `windows/webengine_profile.py`）
 5. 本地 JSON 配置：屏幕来源、隐私模式、忽略应用、启用开关、免打扰和临时静默持久化。（已完成，见 `config.py`）
-6. 明确“仅隐藏”和“删除系统通知”两个关闭语义（`user_action` 桥接接口已就位）。
-7. 前端拆分 `NotificationCard.vue`、`useCardSize.js`、`theme.css`，并显示时间戳。
-8. 覆盖 12.3 的真机矩阵。
+6. 明确“仅隐藏”和“删除系统通知”两个关闭语义。（已完成，见 M3-4）
+7. 前端拆分 `NotificationCard.vue`、`useCardSize.js`、`theme.css`，并显示时间戳。（已完成，见 M3-5）
+8. 覆盖 12.3 的真机矩阵。（未覆盖，待办）
 
 ---
 

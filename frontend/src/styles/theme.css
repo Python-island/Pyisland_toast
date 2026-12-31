@@ -1,0 +1,51 @@
+/* 卡片配色与进出场动画的统一定义。
+   组件里只引用这里的变量，不再各自写死颜色；深浅色跟随系统主题。 */
+
+:root {
+  --card-bg: rgba(255, 255, 255, 0.97);
+  --card-border: rgba(15, 23, 42, 0.1);
+  --title-color: #151821;
+  --body-color: #5b6472;
+  --time-color: rgba(91, 100, 114, 0.72);
+  --close-color: #687083;
+  --close-hover-bg: rgba(15, 23, 42, 0.07);
+  --close-hover-color: #111318;
+  --remove-hover-bg: rgba(217, 48, 37, 0.1);
+  --remove-hover-color: #c5221f;
+  --action-color: #2f6fed;
+  --action-bg: rgba(47, 111, 237, 0.08);
+  --action-border: rgba(47, 111, 237, 0.22);
+  --action-hover-color: #1d4fd0;
+  --action-hover-bg: rgba(47, 111, 237, 0.16);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --card-bg: rgba(24, 25, 30, 0.97);
+    --card-border: rgba(255, 255, 255, 0.12);
+    --title-color: #ffffff;
+    --body-color: rgba(240, 243, 250, 0.74);
+    --time-color: rgba(240, 243, 250, 0.5);
+    --close-color: rgba(255, 255, 255, 0.52);
+    --close-hover-bg: rgba(255, 255, 255, 0.1);
+    --close-hover-color: #ffffff;
+    --remove-hover-bg: rgba(255, 138, 128, 0.16);
+    --remove-hover-color: #ff8a80;
+    --action-color: #9cc2ff;
+    --action-bg: rgba(110, 168, 254, 0.14);
+    --action-border: rgba(110, 168, 254, 0.28);
+    --action-hover-color: #cfe1ff;
+    --action-hover-bg: rgba(110, 168, 254, 0.24);
+  }
+}
+
+/* 卡片紧贴窗口边缘，进出场只做透明度变化，避免位移被窗口裁掉。 */
+.toast-enter-active,
+.toast-leave-active {
+  transition: opacity 220ms ease;
+}
+
+.toast-enter-from,
+.toast-leave-to {
+  opacity: 0;
+}

@@ -436,3 +436,50 @@
 3. 前端拆分 `NotificationCard.vue`、`useCardSize.js`、`theme.css`，并显示时间戳。
 4. 覆盖技术方案 12.3 的真机矩阵。
 
+## 2027-01-01：M3-4 两种关闭语义与 M3-5 前端拆分
+
+### 口径确认
+
+- 用户拍板：「删除系统通知」用并排两个按钮暴露（× 仅隐藏 + 🗑 隐藏并从通知中心删除），不做配置项切换；可选动作（打开来源应用、复制验证码）留到后续；12.3 真机矩阵本轮只记为未覆盖；托盘入口放到后续。
+
+### 本次完成
+
+M3-4 两种关闭语义：
+
+- `notifications/models.py`：新增 `REMOVE_ACTION_ID = "remove"`；`to_payload()` 增加 `canRemove`（`native_id >= 0` 为真，本地告示为假）。
+- `notifications/source.py`：`NotificationSource` 协议新增 `remove_notification(native_id) -> bool`（删除失败返回 `False`，不抛异常）。
+- `notifications/winrt_source.py`：实现 `remove_notification`——先查权限（不是 `ALLOWED` 直接返回 `False` 并记 warning），再调用 `UserNotificationListener.remove_notification(native_id)`；类说明从“只做读取”改成“默认只读取，只有显式调用才删除”。`notifications/fake_source.py`：按 `native_id` 删除，找不到返回 `False`。
+- `notifications/poller.py`：新增 `removeFinished(int, bool)` 信号与线程安全的 `request_remove()`：用 `asyncio.run_coroutine_threadsafe` 把删除协程投递到线程内事件循环；线程没起来、事件循环已关闭或源不支持删除时都回报 `False`。
+- `controller.py`：`LiveController` 新增 `request_remove()` 和 `removeFinished` 转发；没有轮询线程时直接回报失败。
+- `windows/toast_manager.py`：新增 `removeRequested(key, native_id)` 信号；`_on_action` 收到 `remove` 时按当前显示的通知取 `native_id`，告示 key、已不在窗口里的 key 和 `native_id < 0` 都不发请求；隐私模式 payload 同步带 `canRemove`。
+- `app.py`：`manager.removeRequested` → `controller.request_remove`，`controller.removeFinished` 打印 `[remove] native_id=… 已从通知中心删除/删除失败`（不含正文）。
+- 前端：卡片右侧并排两个按钮，🗑 只在 `canRemove` 为真时出现，点击后先 `user_action(id, "remove")` 再走原来的关闭流程。
+
+M3-5 前端拆分与时间戳：
+
+- 新增 `frontend/src/components/NotificationCard.vue`（单条卡片，只负责展示和冒泡点击）、`frontend/src/composables/useCardSize.js`（ResizeObserver + `requestAnimationFrame` 上报尺寸）、`frontend/src/styles/theme.css`（深浅色变量与进出场过渡，在 `main.js` 里全局引入）。
+- `App.vue` 只保留桥接、当前通知状态、关闭计时和 payload 规范化；浏览器预览加 `?prompt=1` 可预览告示卡片。
+- 时间戳显示在标题行右侧（`HH:MM`），告示卡片不显示，隐私模式仍显示。
+- 文档同步：技术方案 5.2（payload 与桥接接口）、6.4（删除语义已落地）、9.2（组件边界）、12.3（矩阵未覆盖）、13 节新增 M3-4 / M3-5、15 节 M3 顺序；README 功能、进度表、测试数量、原理图、项目结构、已知限制。
+
+### 已验证
+
+- `compileall` 通过；`unittest` **225 项通过**（新增 17 项：模型 `canRemove`、假源按 id 删除、轮询线程删除成功 / 失败 / 未运行 / 源不支持、控制器转发、管理器 `removeRequested` 与隐私模式 `canRemove`、WinRT 删除的假 listener 测试）；`npm run build` 成功。
+- 真机删除链路：用 win11toast 发一条测试通知 → 读到 `native_id=73955` → `remove_notification` 返回 `True` → 再次快照里已经没有这条（只删自己发的那一条）。
+- 真实窗口 + 真实前端（假源）：DOM 里同时有 `remove` / `close` 两个按钮，时间戳文本 `00:41` 与通知创建时间一致；点击 🗑 后日志依次出现 `[action] … -> remove`、`[removeRequested] key=… native_id=101`、`[removeFinished] native_id=101 ok=True`，假源剩余 `[]`；点击 × 后假源仍剩 `[102]`（只隐藏、不删除）。
+
+### 当前实现边界
+
+- 删除是“尽力而为”：横幅一定隐藏，删除失败只在控制台记一行日志，不重新弹窗也不提示用户。
+- 删除请求只对当前显示的那条通知有效；窗口里已经换成别的通知时，迟到的点击会被忽略。
+- 隐私模式下卡片内容被隐藏，但删除按钮仍然出现（删的是系统通知本身）。
+- 只按单条 `native_id` 删除，不做“清空全部”（`ClearNotifications` 会删掉其他应用的通知，仍然不做）。
+- 时间戳取通知创建时间的本地 `HH:MM`，不做“几分钟前”这类相对时间。
+- 12.3 真机矩阵未覆盖：多屏、100% / 150% 缩放、任务栏位置等场景本轮没测。
+
+### 下一步
+
+1. 托盘补入口：解除静默、忽略应用选择、总开关。
+2. 可选动作：打开来源应用、复制验证码。
+3. 覆盖技术方案 12.3 的真机矩阵。
+
