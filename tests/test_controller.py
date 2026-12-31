@@ -315,6 +315,15 @@ class TrayControllerTests(unittest.TestCase):
     def test_do_not_disturb_action_text(self) -> None:
         self.assertEqual(self.tray.do_not_disturb_action_text, "免打扰")
 
+    def test_reload_action_emits(self) -> None:
+        events: list[str] = []
+        self.tray.reloadConfigRequested.connect(lambda: events.append("reload"))
+
+        self.tray._reload_action.trigger()
+
+        self.assertEqual(events, ["reload"])
+        self.assertEqual(self.tray.reload_action_text, "重新加载配置")
+
 
 if __name__ == "__main__":
     unittest.main()

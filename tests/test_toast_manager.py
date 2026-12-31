@@ -15,10 +15,12 @@ from PySide6.QtWidgets import QApplication
 from pyisland_toast.notifications.models import AppInfo, NotificationItem
 from pyisland_toast.notify_policy import NotifyPolicy, source_key
 from pyisland_toast.windows.toast_manager import (
+    PRIVACY_TITLE,
     PROMPT_BODY,
     PROMPT_KEY_PREFIX,
     PROMPT_MAX_WIDTH,
     PROMPT_TITLE,
+    PROMPT_TITLE_PRIVACY,
     ToastManager,
 )
 
@@ -65,6 +67,7 @@ class FakeWindow(QObject):
         super().__init__()
         self.payloads: list[dict] = []
         self.offsets: list[tuple[int, bool]] = []
+        self.screen_modes: list[str] = []
         self.dismiss_requests = 0
         self._close_log = close_log if close_log is not None else []
         self._height = height
@@ -89,6 +92,9 @@ class FakeWindow(QObject):
 
     def set_screen(self, screen) -> None:
         self._screen = screen
+
+    def set_screen_mode(self, mode: str) -> None:
+        self.screen_modes.append(mode)
 
     def current_screen(self):
         return self._screen
@@ -369,6 +375,53 @@ class ToastManagerTests(unittest.TestCase):
         self.assertEqual(self.manager.visible_count, 0)
         self.assertIsNone(self.manager.prompt_key)
 
+    # ---- 隐私模式 ----
+
+    def test_privacy_mode_hides_content(self) -> None:
+        self.manager.set_privacy_mode(True)
+        self.manager.notify(make_item(1))
+
+        payload = self.windows[0].payload
+        self.assertEqual(payload["id"], make_item(1).key)
+        self.assertEqual(payload["title"], PRIVACY_TITLE)
+        self.assertEqual(payload["body"], "")
+        self.assertEqual(payload["appName"], "")
+        self.assertEqual(payload["icon"], "")
+        self.assertEqual(payload["actions"], [])
+
+    def test_privacy_mode_applies_to_updates(self) -> None:
+        self.manager.set_privacy_mode(True)
+        self.manager.notify(make_item(1))
+        self.manager.notify(make_item(1, body="新正文"))
+
+        self.assertEqual(len(self.windows[0].payloads), 2)
+        self.assertEqual(self.windows[0].payload["body"], "")
+        self.assertEqual(self.windows[0].payload["title"], PRIVACY_TITLE)
+
+    def test_privacy_mode_off_keeps_content(self) -> None:
+        self.manager.notify(make_item(1))
+
+        self.assertFalse(self.manager.privacy_mode)
+        self.assertEqual(self.windows[0].payload["title"], "标题 1")
+        self.assertEqual(self.windows[0].payload["body"], "正文 1")
+
+    def test_privacy_mode_hides_prompt_source(self) -> None:
+        self.manager.set_privacy_mode(True)
+        self.manager.show_prompt("app", "测试应用", 5)
+
+        self.assertEqual(
+            self.prompt_windows[0].payload["title"], PROMPT_TITLE_PRIVACY
+        )
+
+    def test_screen_mode_change_reaches_both_windows(self) -> None:
+        self.manager.notify(make_item(1))
+        self.manager.show_prompt("app", "测试应用", 5)
+
+        self.manager.set_screen_mode("primary")
+
+        self.assertEqual(self.windows[0].screen_modes[-1], "primary")
+        self.assertEqual(self.prompt_windows[0].screen_modes[-1], "primary")
+
     # ---- 退出清理 ----
 
     def test_shutdown_destroys_both_windows_and_is_idempotent(self) -> None:
@@ -409,6 +462,7 @@ class PolicyIntegrationTests(unittest.TestCase):
             burst_window_s=10.0,
             burst_cooldown_s=60.0,
             clock=self.clock,
+            mute_clock=self.clock,
         )
         self.manager = ToastManager(
             self._factory,

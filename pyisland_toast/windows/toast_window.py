@@ -207,6 +207,12 @@ class ToastWindow(QWidget):
         self._pinned_screen = screen
         self.reposition()
 
+    def set_screen_mode(self, mode: str) -> None:
+        """切换屏幕选择策略（``cursor`` / ``primary``）；已固定的屏幕会被清掉。"""
+        self._screen_mode = mode
+        self._pinned_screen = None
+        self.reposition()
+
     def set_stack_offset(self, offset: int, animate: bool = False) -> None:
         """设置相对屏幕顶部的堆叠偏移，由 ``ToastManager`` 传入。"""
         offset = max(0, int(offset))

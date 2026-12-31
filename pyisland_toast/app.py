@@ -9,7 +9,11 @@ M2 阶段支持三种通知来源：
 屏幕顶部只有一个通知窗口：新通知到达时直接顶掉旧通知，不会往下堆叠。
 触发同来源刷屏拦截时，告示单独弹在屏幕右上角，不占用通知窗口，也就不会丢弃通知。
 
-M3 起 live 模式默认带系统托盘，可以暂停/继续监听、检查权限、打开通知设置和退出。
+M3 起 live 模式默认带系统托盘，可以暂停/继续监听、检查权限、打开通知设置、重新加载配置和退出。
+
+M3-3 起读取本地 JSON 配置（``%APPDATA%\\PyislandToast\\config.json``）：
+屏幕来源、隐私模式、忽略应用、总开关，以及免打扰、限流参数和临时静默都会持久化；
+托盘里的“重新加载配置”会重新读文件并立即应用。
 
 真实源（``winrt``）启动后会在通知基线建立时发一条“Pytoast正在运行”，
 并确认自己的通知源能读回它（启动自检）；``--no-startup-toast`` 可关闭。
@@ -25,6 +29,7 @@ from datetime import datetime
 from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import QApplication
 
+from .config import AppConfig, describe, ensure_config_file, load_config, save_config
 from .controller import LiveController
 from .notifications.fake_source import FakeNotificationSource
 from .notifications.models import AppInfo, NotificationItem
@@ -81,8 +86,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--screen",
         choices=("cursor", "primary"),
-        default="cursor",
-        help="通知显示在鼠标所在屏幕还是主屏幕，默认跟随鼠标。",
+        default=None,
+        help=(
+            "通知显示在鼠标所在屏幕还是主屏幕；"
+            "不传时取配置文件 displayScreen，未配置时跟随鼠标。"
+        ),
     )
     parser.add_argument(
         "--duration",
@@ -225,14 +233,50 @@ def open_notification_settings() -> None:
         print(f"[warn] 打开通知设置失败：{exc!r}", file=sys.stderr)
 
 
-def run_live(app: QApplication, args: argparse.Namespace) -> int:
+def apply_config(
+    config: AppConfig,
+    *,
+    policy: NotifyPolicy,
+    manager: ToastManager,
+    screen_state: dict[str, str],
+) -> None:
+    """把配置应用到策略和窗口管理器；启动和托盘“重新加载配置”共用这一段。"""
+    policy.set_enabled(config.enabled)
+    policy.set_do_not_disturb(config.do_not_disturb)
+    policy.set_ignored_apps(config.ignore_apps)
+    policy.set_burst_limits(
+        config.burst_threshold,
+        config.burst_window_s,
+        config.burst_cooldown_s,
+    )
+    policy.restore_mutes(config.muted_sources, emit=False)
+    manager.set_privacy_mode(config.privacy_mode)
+    screen_state["mode"] = config.display_screen
+    manager.set_screen_mode(config.display_screen)
+
+
+def sync_config_from_policy(config: AppConfig, policy: NotifyPolicy) -> None:
+    """把运行时的免打扰和临时静默回填到配置对象（写盘前调用）。"""
+    config.do_not_disturb = policy.do_not_disturb
+    config.muted_sources = policy.muted_sources()
+
+
+def run_live(
+    app: QApplication,
+    args: argparse.Namespace,
+    config: AppConfig,
+    config_file,
+) -> int:
     """M2/M3 行为：轮询通知源，由 ToastManager 在单个窗口里展示最新通知。"""
     # 通知窗口关闭不代表应用退出，否则最后一条横幅消失时进程就结束了。
     app.setQuitOnLastWindowClosed(False)
 
+    # 屏幕策略可能被“重新加载配置”改掉，窗口工厂每次创建时都读最新值。
+    screen_state = {"mode": args.screen or config.display_screen}
+
     def create_window() -> ToastWindow:
         return ToastWindow(
-            screen_mode=args.screen,
+            screen_mode=screen_state["mode"],
             dev=args.dev,
             debug_bounds=args.debug_bounds,
         )
@@ -240,7 +284,7 @@ def run_live(app: QApplication, args: argparse.Namespace) -> int:
     def create_prompt_window() -> ToastWindow:
         """限流告示用右上角窗口：不挡顶部中间的通知，也就不用丢弃通知。"""
         return ToastWindow(
-            screen_mode=args.screen,
+            screen_mode=screen_state["mode"],
             dev=args.dev,
             debug_bounds=args.debug_bounds,
             anchor=ANCHOR_TOP_RIGHT,
@@ -249,13 +293,49 @@ def run_live(app: QApplication, args: argparse.Namespace) -> int:
     policy = NotifyPolicy(parent=app)
     manager = ToastManager(
         create_window,
-        screen_mode=args.screen,
+        screen_mode=screen_state["mode"],
         policy=policy,
         prompt_window_factory=create_prompt_window,
     )
+    apply_config(config, policy=policy, manager=manager, screen_state=screen_state)
+
+    # 免打扰和临时静默要写回配置文件；应用配置期间不重复写。
+    applying = {"busy": False}
+
+    def persist() -> None:
+        if applying["busy"]:
+            return
+        sync_config_from_policy(config, policy)
+        try:
+            save_config(config, config_file)
+        except OSError as exc:  # 只读目录等情况下不影响主流程
+            print(f"[warn] 配置保存失败：{exc!r}", file=sys.stderr)
+
+    def reload_config() -> None:
+        nonlocal config
+        new_config = load_config(config_file)
+        applying["busy"] = True
+        try:
+            apply_config(
+                new_config,
+                policy=policy,
+                manager=manager,
+                screen_state=screen_state,
+            )
+        finally:
+            applying["busy"] = False
+        config = new_config
+        print(f"[config] 已重新加载配置：{config_file}")
+        print(f"[config] {describe(config)}")
+
+    policy.doNotDisturbChanged.connect(lambda _enabled: persist())
+    policy.muteChanged.connect(lambda _key, _muted: persist())
 
     policy.doNotDisturbChanged.connect(
         lambda enabled: print(f"[policy] 免打扰已{'开启' if enabled else '关闭'}")
+    )
+    policy.enabledChanged.connect(
+        lambda enabled: print(f"[policy] 通知岛已{'启用' if enabled else '停用'}")
     )
     policy.burstDetected.connect(
         lambda key, name, count: print(
@@ -323,6 +403,7 @@ def run_live(app: QApplication, args: argparse.Namespace) -> int:
         tray.quitRequested.connect(app.quit)
         tray.doNotDisturbToggled.connect(policy.set_do_not_disturb)
         policy.doNotDisturbChanged.connect(tray.set_do_not_disturb)
+        tray.reloadConfigRequested.connect(reload_config)
         if selfcheck is not None:
             selfcheck.passed.connect(
                 lambda _key: tray.show_message("启动自检", "已成功读回启动通知")
@@ -363,6 +444,17 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     configure_console()
 
+    # 配置只在这里读一次：文件不存在时会写一份默认配置，方便用户直接改。
+    config, config_file, created = ensure_config_file()
+    print(
+        f"[config] {'已创建默认配置' if created else '已加载配置'}：{config_file}"
+    )
+    print(f"[config] {describe(config)}")
+
+    # 命令行参数优先于配置文件。
+    if args.screen is None:
+        args.screen = config.display_screen
+
     qt_argv = sys.argv if argv is None else [sys.argv[0], *argv]
     app = QApplication(qt_argv)
     app.setApplicationName("Pyisland Toast")
@@ -370,7 +462,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.source == "demo":
             return run_demo(app, args)
-        return run_live(app, args)
+        return run_live(app, args, config, config_file)
     finally:
         # 所有窗口和 page 都已销毁，这里才能安全释放共享 profile。
         release_profile()

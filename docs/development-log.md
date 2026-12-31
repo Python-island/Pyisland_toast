@@ -389,3 +389,50 @@
 - 告示卡片最大 340px、通知窗口最大 600px：屏幕可用宽度小于约 980px 时两者可能横向重叠，目前没有做避让。
 - 告示窗口同样只有一个实例：不同来源先后触发限流时，后一条告示会顶掉前一条。
 
+## 2026-12-31：M3-3 本地 JSON 配置与状态持久化
+
+### 本次完成
+
+- 口径确认（用户拍板）：配置文件放用户目录；范围是四项基础配置 + 免打扰 + 临时静默；生效方式为托盘“重新加载配置”（不做文件监听）；隐私模式只显示提示语。
+- 新增 `pyisland_toast/config.py`：
+  - `config_path()`：环境变量 `PYISLAND_TOAST_CONFIG` → `%APPDATA%\PyislandToast\config.json` → 用户目录兜底 → `cwd`。
+  - `AppConfig` 数据类（`enabled` / `display_screen` / `privacy_mode` / `ignore_apps` / `do_not_disturb` / 限流三项 / `muted_sources`）与 JSON 字段名映射。
+  - `from_dict()` 做类型校验（非法回退默认并警告，阈值 ≥2、秒数 ≥0.1，过期或非法的静默直接丢弃）、`to_dict()`、`active_mutes()`、`load_config()`、`save_config()`（先写 `.tmp` 再替换）、`ensure_config_file()`、`describe()`（一行摘要，不含通知正文）。
+- `notify_policy.py`：
+  - 新增 `DECISION_IGNORED`、总开关 `enabled`（`set_enabled` + `enabledChanged`）、`set_ignored_apps()`（比较用 casefold，保留原样大小写）、`set_burst_limits()`。
+  - 静默到期改为绝对时刻（`mute_clock`），新增 `muted_sources()` / `restore_mutes(emit=False)` / `mute_source_until()`。
+  - `decide()` 顺序：总开关 → 免打扰 → 忽略应用 → 临时静默 → 按来源限流（忽略的通知不计入刷屏次数）。
+- `windows/toast_manager.py`：`set_privacy_mode()`（`PRIVACY_TITLE = "收到一条新通知"`，payload 只留 id，空 appName / 空 icon / 空 body / 空 actions）、隐私模式下告示用通用标题 `PROMPT_TITLE_PRIVACY`、`set_screen_mode()`。
+- `windows/toast_window.py`：新增 `set_screen_mode()`，清掉固定屏幕并重新定位。
+- `tray.py`：新增 `reloadConfigRequested` 信号和“重新加载配置”菜单项。
+- `app.py`：
+  - `--screen` 默认改为 `None`，不传时取配置里的 `displayScreen`（命令行仍优先）。
+  - 启动时 `ensure_config_file()`，打印 `[config] 已创建默认配置/已加载配置：<路径>` 和一行摘要。
+  - 新增模块级 `apply_config()` 与 `sync_config_from_policy()`；运行期 `persist()` 只在免打扰或静默变化时写盘，应用配置期间不重复写；`reload_config()` 由托盘触发并打印两行 `[config]`。
+- 测试：新增 `tests/test_config.py`（默认值、`from_dict` 校验、读写往返、路径解析、`describe`、`apply_config`、回写往返），`tests/test_notify_policy.py` 增加总开关 / 忽略应用 / 静默持久化 / 限流参数，`tests/test_toast_manager.py` 增加隐私模式与屏幕策略下发，`tests/test_controller.py` 增加“重新加载配置”信号。
+- 文档同步：技术方案 4 节模块、10.2 改为“已落地”并写清字段口径、13 节新增 M3-3、15 节 M3 顺序；README 功能、进度表、参数表、新增“配置文件”章节、原理图、项目结构、已知限制。
+
+### 已验证
+
+- `compileall` 通过；`unittest` **208 项通过**。
+- 默认路径首次运行：`%APPDATA%\PyislandToast\config.json` 自动创建，内容为默认配置，摘要为 `启用=开 屏幕=cursor 隐私=关 忽略=0 免打扰=关 限流=5条/10秒 冷却=60秒 静默=0`。
+- 临时配置（`privacyMode: true`、`ignoreApps: ["微信"]`、`displayScreen: "primary"`）跑 `--source fake --check`：5 条假通知只 `shown` 4 条，微信被忽略；配置文件 SHA256 前后一致（没有多余写盘）；stderr 为空。
+- 临时配置预置未到期的 `mutedSources` 跑 `--source winrt --check`：摘要显示 `静默=1`，期间用 `scripts/send_test_toast.py --count 3` 连发 3 条真实通知，日志没有任何 `shown`（静默在重启后继续生效）；测试通知已用 `--clear --app-id Python` 清理。
+
+### 当前实现边界
+
+- 配置只在启动时读一次，不做文件监听；改完文件要在托盘点“重新加载配置”。
+- 重载只影响之后展示的通知，已经显示的卡片不会按新的隐私模式改写。
+- 托盘里没有“解除静默”“忽略应用”“总开关”的入口，只能改 JSON 后重载（静默也可以等它到期）。
+- 忽略应用按应用名匹配（兼容 app_id）：无包身份通知的应用名都是“未知应用”，忽略它会连带忽略所有这类通知。
+- 已过期的静默在读取时被丢弃，但不会立刻从文件里清掉，要等下一次保存配置。
+- `enabled` 关闭或免打扰期间，轮询和去重照常进行，期间到达的通知不会补弹。
+- 免打扰和静默的写盘目前只有单元测试覆盖（`sync_config_from_policy` + `save_config` 往返），端到端要等实际点一次托盘开关或告示按钮。
+
+### 下一步
+
+1. 明确“仅隐藏”和“删除系统通知”两个关闭语义（`user_action` 桥接接口已就位）。
+2. 托盘补入口：解除静默、忽略应用选择、总开关。
+3. 前端拆分 `NotificationCard.vue`、`useCardSize.js`、`theme.css`，并显示时间戳。
+4. 覆盖技术方案 12.3 的真机矩阵。
+

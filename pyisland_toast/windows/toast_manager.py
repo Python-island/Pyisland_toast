@@ -38,6 +38,11 @@ PROMPT_BODY = "是否要设为短时间不弹出？"
 #: 告示卡片的最大宽度。右上角窗口比通知卡片窄，尽量不和顶部中间的通知重叠。
 PROMPT_MAX_WIDTH = 340
 
+#: 隐私模式下卡片统一显示的标题：不暴露应用名、原标题和正文。
+PRIVACY_TITLE = "收到一条新通知"
+#: 隐私模式下告示不显示来源名。
+PROMPT_TITLE_PRIVACY = "检测到弹窗次数过多"
+
 #: 告示按钮：``mute:<分钟数>``。
 MUTE_ACTIONS: tuple[tuple[str, str], ...] = tuple(
     (f"mute:{minutes}", label) for minutes, label in MUTE_CHOICES
@@ -103,6 +108,8 @@ class ToastManager(QObject):
         self._prompt_item: NotificationItem | None = None
         self._prompt_visible = False
 
+        self._privacy = False
+
         self._connect_screen_signals()
 
         if policy is not None:
@@ -151,6 +158,21 @@ class ToastManager(QObject):
     def policy(self) -> NotifyPolicy | None:
         return self._policy
 
+    @property
+    def privacy_mode(self) -> bool:
+        """隐私模式：卡片只显示“收到一条新通知”。"""
+        return self._privacy
+
+    def set_privacy_mode(self, enabled: bool) -> None:
+        """开关隐私模式；只影响之后展示的通知，已经显示的卡片不会改写。"""
+        self._privacy = bool(enabled)
+        logger.info("隐私模式已%s", "开启" if self._privacy else "关闭")
+
+    def set_screen_mode(self, mode: str) -> None:
+        """切换屏幕选择策略（``cursor`` / ``primary``），并立即重新定位两个窗口。"""
+        self._screen_mode = mode
+        self._refresh_screens()
+
     def visible_keys(self) -> list[str]:
         return [self._current_key] if self._visible and self._current_key else []
 
@@ -196,7 +218,7 @@ class ToastManager(QObject):
             self._current_item = item
             window = self._window
             if window is not None:
-                window.present(item.to_payload())
+                window.present(self._payload_for(item))
             return
 
         if self._visible and self._current_key is not None:
@@ -220,7 +242,11 @@ class ToastManager(QObject):
                 name=PROMPT_APP_NAME,
                 icon_data_url=icon_data_url(),
             ),
-            title=PROMPT_TITLE.format(name=name),
+            title=(
+                PROMPT_TITLE_PRIVACY
+                if self._privacy
+                else PROMPT_TITLE.format(name=name)
+            ),
             body=PROMPT_BODY,
             sticky=True,
             key=f"{PROMPT_KEY_PREFIX}{key}",
@@ -315,8 +341,26 @@ class ToastManager(QObject):
         self._current_item = item
         self._visible = True
 
-        window.present(item.to_payload())
+        window.present(self._payload_for(item))
         self.shown.emit(item.key)
+
+    def _payload_for(self, item: NotificationItem) -> dict:
+        """生成发给前端的 payload；隐私模式下只保留一条通用提示。"""
+        payload = item.to_payload()
+        if not self._privacy:
+            return payload
+
+        return {
+            "id": item.key,
+            "appName": "",
+            "title": PRIVACY_TITLE,
+            "body": "",
+            "icon": "",
+            "timestamp": payload.get("timestamp", ""),
+            "duration": payload.get("duration"),
+            "sticky": item.sticky,
+            "actions": [],
+        }
 
     def _present_prompt(self, item: NotificationItem) -> None:
         key = item.key
@@ -427,13 +471,17 @@ class ToastManager(QObject):
     # ---- 屏幕变化 ----
 
     def _refresh_screens(self) -> None:
-        """屏幕热插拔或主屏变化后，重新为两个窗口选择屏幕。"""
+        """屏幕热插拔、主屏变化或配置改了屏幕策略后，重新为两个窗口选择屏幕。"""
         screen = None
         for window in (self._window, self._prompt_window):
             if window is None:
                 continue
             if screen is None:
                 screen = choose_screen(self._screen_mode)
+
+            set_mode = getattr(window, "set_screen_mode", None)
+            if callable(set_mode):
+                set_mode(self._screen_mode)
             window.set_screen(screen)
         self._apply_offset()
 

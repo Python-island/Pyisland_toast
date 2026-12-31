@@ -1,4 +1,4 @@
-"""系统托盘：暂停/继续监听、免打扰、权限状态、打开通知设置、退出。
+"""系统托盘：暂停/继续监听、免打扰、权限状态、打开通知设置、重新加载配置、退出。
 
 图标优先用 ``frontend/public/img`` 里的真实图标文件，找不到时才用代码绘制。
 """
@@ -113,6 +113,8 @@ class TrayController(QObject):
     quitRequested = Signal()
     #: 用户在托盘里勾选/取消“免打扰”，参数为是否开启。
     doNotDisturbToggled = Signal(bool)
+    #: 用户在托盘里点了“重新加载配置”。
+    reloadConfigRequested = Signal()
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -154,6 +156,13 @@ class TrayController(QObject):
         )
         self._menu.addAction(self._settings_action)
 
+        self._reload_action = QAction("重新加载配置", self._menu)
+        self._reload_action.setToolTip("重新读取 config.json 并立即应用")
+        self._reload_action.triggered.connect(
+            lambda: self.reloadConfigRequested.emit()
+        )
+        self._menu.addAction(self._reload_action)
+
         self._menu.addSeparator()
         self._quit_action = QAction("退出", self._menu)
         self._quit_action.triggered.connect(lambda: self.quitRequested.emit())
@@ -182,6 +191,10 @@ class TrayController(QObject):
     @property
     def do_not_disturb_action_text(self) -> str:
         return self._dnd_action.text()
+
+    @property
+    def reload_action_text(self) -> str:
+        return self._reload_action.text()
 
     # ---- 界面更新 ----
 
