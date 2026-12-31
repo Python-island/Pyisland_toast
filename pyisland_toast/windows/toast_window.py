@@ -23,8 +23,10 @@ from ..bridge import ToastBridge
 from ..paths import dist_index
 from .native_win32 import apply_no_activate
 from .screen_utils import choose_screen, top_center_rect
+from .webengine_profile import shared_profile
 
-TOP_MARGIN = 12
+#: 窗口距屏幕可用区域顶部的距离。留出一段，避免压住浏览器、IDE 等软件的工具栏。
+TOP_MARGIN = 40
 INITIAL_WIDTH = 600
 INITIAL_HEIGHT = 90
 MAX_WINDOW_WIDTH = 600
@@ -40,7 +42,11 @@ MOVE_ANIMATION_MS = 180
 
 
 class ToastWindow(QWidget):
-    """单条通知对应一个顶层窗口，窗口尺寸由 Vue 内容上报后调整。"""
+    """屏幕顶部的通知窗口，窗口尺寸由 Vue 内容上报后调整。
+
+    整个应用只有一个实例：新通知直接替换窗口里的内容，旧通知立刻消失，
+    不会另开窗口往下排。
+    """
 
     #: 窗口已经关闭（动画结束、兜底关闭都会触发，只触发一次）。
     closed = Signal()
@@ -122,20 +128,16 @@ class ToastWindow(QWidget):
     def _init_webengine(self) -> None:
         # 延迟导入 WebEngine，避免不使用界面的纯逻辑测试承担 Chromium 初始化成本。
         from PySide6.QtWebChannel import QWebChannel
-        from PySide6.QtWebEngineCore import QWebEnginePage, QWebEngineProfile
+        from PySide6.QtWebEngineCore import QWebEnginePage
         from PySide6.QtWebEngineWidgets import QWebEngineView
-
-        profile = QWebEngineProfile(self)
-        profile.setPersistentCookiesPolicy(
-            QWebEngineProfile.PersistentCookiesPolicy.NoPersistentCookies
-        )
-        profile.setHttpCacheType(QWebEngineProfile.HttpCacheType.NoCache)
 
         self.view = QWebEngineView(self)
         self.view.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
         self.view.setStyleSheet("background: transparent;")
 
-        page = QWebEnginePage(profile, self.view)
+        # profile 是应用级共享的（见 webengine_profile.py），窗口只创建 page，
+        # 这样窗口销毁时不会再出现“profile 先于 page 释放”的警告。
+        page = QWebEnginePage(shared_profile(), self.view)
         page.setBackgroundColor(Qt.GlobalColor.transparent)
 
         settings = page.settings()
@@ -253,8 +255,14 @@ class ToastWindow(QWidget):
     # ---- 展示与关闭 ----
 
     def present(self, payload: dict, duration_ms: int | None = None) -> None:
-        """展示或更新一条通知。每个窗口只承载一条通知。"""
+        """展示或替换窗口里的通知。
+
+        窗口实例会被反复复用：新通知到达时直接替换内容，旧通知立刻消失，
+        不会另开窗口往下排；窗口关闭之后也可以再次 ``present`` 重新显示。
+        """
         self._closing = False
+        # 复用窗口时允许再次发出 closed 信号。
+        self._closed_emitted = False
         data = dict(payload)
         if duration_ms is not None:
             data["duration"] = duration_ms
@@ -377,6 +385,9 @@ class ToastWindow(QWidget):
         self._safety_timer.start(DISMISS_SAFETY_MS)
 
     def _on_close_finished(self) -> None:
+        # 迟到的离场回调不能把刚替换上来的新通知关掉。
+        if not self._closing:
+            return
         self._dismiss_timer.stop()
         self._safety_timer.stop()
         self.close()

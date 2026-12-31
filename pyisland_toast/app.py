@@ -3,8 +3,10 @@
 M2 阶段支持三种通知来源：
 
 - ``winrt``：读取 Windows 通知中心的真实 Toast（默认）。
-- ``fake``：内存假源，用于在没有真实通知时验证排队、堆叠和补位。
+- ``fake``：内存假源，用于在没有真实通知时验证展示与替换。
 - ``demo``：M1 的单条示例通知。
+
+屏幕顶部只有一个通知窗口：新通知到达时直接顶掉旧通知，不会往下堆叠。
 
 M3 起 live 模式默认带系统托盘，可以暂停/继续监听、检查权限、打开通知设置和退出。
 
@@ -31,6 +33,7 @@ from .startup_check import StartupSelfCheck
 from .tray import TrayController
 from .windows.toast_manager import ToastManager
 from .windows.toast_window import ToastWindow
+from .windows.webengine_profile import destroy_object, release_profile
 
 DEMO_PAYLOAD = {
     "appName": "Pyisland Toast",
@@ -39,7 +42,7 @@ DEMO_PAYLOAD = {
 }
 
 FAKE_SAMPLES = (
-    ("Pyisland Toast", "M2 队列与堆叠", "连续多条通知会依次排在顶部，关闭一条后其余窗口上移。"),
+    ("Pyisland Toast", "单窗口展示", "新通知到达时会直接顶掉这条，旧通知立刻消失。"),
     ("微信", "张三", "晚上一起吃饭吗？"),
     ("邮件", "周报提醒", "本周周报还没有提交，请尽快完成。"),
     (
@@ -51,7 +54,7 @@ FAKE_SAMPLES = (
 )
 FAKE_DURATION_MS = 4000
 FAKE_FIRST_DELAY_MS = 1200
-FAKE_INTERVAL_MS = 700
+FAKE_INTERVAL_MS = 1500
 
 
 def configure_console() -> None:
@@ -101,12 +104,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=float,
         default=2.0,
         help="winrt/fake 模式的轮询间隔，单位秒，默认 2 秒。",
-    )
-    parser.add_argument(
-        "--max-visible",
-        type=int,
-        default=3,
-        help="同时显示的最大通知条数，其余进入队列，默认 3。",
     )
     parser.add_argument(
         "--no-request-access",
@@ -202,7 +199,11 @@ def run_demo(app: QApplication, args: argparse.Namespace) -> int:
     if args.check:
         QTimer.singleShot(int(args.check_seconds * 1000), app.quit)
 
-    return app.exec()
+    try:
+        return app.exec()
+    finally:
+        # 先销毁窗口（连带 page），再由 main 释放共享 profile。
+        destroy_object(window)
 
 
 def print_status(state: str, detail: str = "") -> None:
@@ -224,7 +225,7 @@ def open_notification_settings() -> None:
 
 
 def run_live(app: QApplication, args: argparse.Namespace) -> int:
-    """M2/M3 行为：轮询通知源，由 ToastManager 负责排队、堆叠和补位。"""
+    """M2/M3 行为：轮询通知源，由 ToastManager 在单个窗口里展示最新通知。"""
     # 通知窗口关闭不代表应用退出，否则最后一条横幅消失时进程就结束了。
     app.setQuitOnLastWindowClosed(False)
 
@@ -238,7 +239,6 @@ def run_live(app: QApplication, args: argparse.Namespace) -> int:
     policy = NotifyPolicy(parent=app)
     manager = ToastManager(
         create_window,
-        max_visible=args.max_visible,
         screen_mode=args.screen,
         policy=policy,
     )
@@ -326,19 +326,10 @@ def run_live(app: QApplication, args: argparse.Namespace) -> int:
             lambda count: print(f"baseline={count}")
         )
         manager.shown.connect(
-            lambda key: print(
-                f"shown={key} visible={manager.visible_count} "
-                f"queued={manager.queued_count}"
-            )
-        )
-        manager.queued.connect(
-            lambda key: print(f"queued={key} queued_total={manager.queued_count}")
+            lambda key: print(f"shown={key} visible={manager.visible_count}")
         )
         manager.dismissed.connect(
-            lambda key: print(
-                f"dismissed={key} visible={manager.visible_count} "
-                f"queued={manager.queued_count}"
-            )
+            lambda key: print(f"dismissed={key} visible={manager.visible_count}")
         )
         QTimer.singleShot(int(args.check_seconds * 1000), app.quit)
 
@@ -347,6 +338,8 @@ def run_live(app: QApplication, args: argparse.Namespace) -> int:
         return app.exec()
     finally:
         controller.stop()
+        # 先销毁窗口（连带 page），再由 main 释放共享 profile。
+        manager.shutdown()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -357,9 +350,13 @@ def main(argv: list[str] | None = None) -> int:
     app = QApplication(qt_argv)
     app.setApplicationName("Pyisland Toast")
 
-    if args.source == "demo":
-        return run_demo(app, args)
-    return run_live(app, args)
+    try:
+        if args.source == "demo":
+            return run_demo(app, args)
+        return run_live(app, args)
+    finally:
+        # 所有窗口和 page 都已销毁，这里才能安全释放共享 profile。
+        release_profile()
 
 
 if __name__ == "__main__":

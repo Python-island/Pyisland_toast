@@ -6,7 +6,7 @@
 
 更新日期：2026-12-31
 
-> 当前进度：M0 顶部窗口骨架、M1 Vue 自适应卡片、M2 通知服务/队列/多窗口堆叠、M3-1 最小托盘/监听控制器/启动自检和 M3-2 托盘免打扰/同来源刷屏拦截/真实图标均已完成；M0/M1 首个重构提交为 `87c03c1`，M3-1 为 `0b51f08` 与 `7d90617`；开发过程见 [`development-log.md`](./development-log.md)。
+> 当前进度：M0 顶部窗口骨架、M1 Vue 自适应卡片、M2 通知服务/队列/多窗口堆叠、M3-1 最小托盘/监听控制器/启动自检和 M3-2 托盘免打扰/同来源刷屏拦截/真实图标均已完成；展示方式已按用户要求改为**单窗口替换**（新通知立刻顶掉旧通知，队列与堆叠已移除）并改用应用级共享 WebEngine profile。M0/M1 首个重构提交为 `87c03c1`，M3-1 为 `0b51f08` 与 `7d90617`；开发过程见 [`development-log.md`](./development-log.md)。
 
 ---
 
@@ -17,7 +17,7 @@
 - 申请系统通知读取权限后，读取 Windows 通知中心中的 Toast 通知。
 - 获取来源应用、标题、正文、图标、通知 ID、创建时间等信息。
 - 在屏幕顶部显示自定义 PySide6 + Vue 通知窗口。
-- 支持多显示器、高 DPI、宽度自适应、多条排队或堆叠。
+- 支持多显示器、高 DPI、宽度自适应；同一时间只显示最新一条通知。
 - 支持关闭当前横幅、删除系统通知、打开来源应用或执行我们自己定义的操作。
 
 ### 1.2 不能直接做到或需要额外方案的事
@@ -75,9 +75,9 @@ NotificationService
         │ Qt Signal（线程安全）
         ▼
 ToastManager
-        │ 创建/更新/关闭 ToastWindow
+        │ 替换/关闭 ToastWindow
         ▼
-ToastWindow（每个可见通知一个顶层窗口）
+ToastWindow（全局唯一的顶部窗口，新通知替换旧通知）
         │ QWebChannel
         ▼
 Vue 3 NotificationCard
@@ -88,10 +88,12 @@ Python 调整窗口尺寸和顶部位置
 
 ### 2.2 为什么 MVP 建议“一条通知一个原生窗口”
 
+> M3-2 之后改为**全局只有一个窗口**：用户要求新通知出现时旧通知立刻消失、直接显示在同一个窗口里。原来“一条通知一个窗口 + 最多 3 条堆叠 + 等待队列”的方案已移除（`--max-visible` 参数随之删除）。下面保留的是 M0～M2 的原始取舍记录。
+
 顶部通知通常同时只有 1～3 条。每条通知使用独立透明窗口有几个好处：
 
 - 窗口矩形尽量紧贴单张卡片，卡片之间的大空隙不会拦截鼠标。
-- 需要注意：为了显示外阴影，卡片外围仍保留少量 padding；这部分在 M1 中仍属于原生窗口命中区域，不能假设 CSS 透明像素会自动穿透。
+- 需要注意：M1 时期卡片外围为了显示外阴影保留过少量 padding，这部分属于原生窗口命中区域，不能假设 CSS 透明像素会自动穿透；现在阴影和 padding 已去掉，窗口命中区域就是卡片本身。
 - 单条通知关闭、动画、自动消失不会影响其他窗口。
 - 多显示器定位和屏幕热插拔处理更简单。
 - 不需要把多个卡片的不规则可见区域同步成 Windows 窗口 Region。
@@ -208,8 +210,9 @@ M3-2 已落地的模块：
 
 ```text
 pyisland_toast/
-├─ notify_policy.py   # NotifyPolicy：免打扰、按来源限流、临时静默
-└─ icons.py           # 图标文件查找与 Data URL（frontend/dist/img → frontend/public/img）
+├─ notify_policy.py              # NotifyPolicy：免打扰、按来源限流、临时静默
+├─ icons.py                      # 图标文件查找与 Data URL（frontend/dist/img → frontend/public/img）
+└─ windows/webengine_profile.py  # 应用级共享 QWebEngineProfile 与显式销毁
 ```
 
 图标资源由用户提供，放在 `frontend/public/img/`（`PyislandLogo.png` / `PyislandLogo.ico`），构建后进入 `frontend/dist/img/`；托盘图标、启动自检通知图标和卡片默认图标都优先用它，找不到文件时才退回代码绘制，不再手绘占位。
@@ -319,12 +322,12 @@ M1 没有把尺寸序列化成 JSON，而是通过 QWebChannel 直接传递两�
 bridge.report_size(width, height)
 ```
 
-尺寸取自最外层 `.stage` 的 `offsetWidth/offsetHeight`，因此包含卡片阴影所需的 padding。Python 侧会向上取整、限制最小尺寸和屏幕最大尺寸，再调用 `setFixedSize()` 并重新顶部居中。
+尺寸取自最外层 `.stage` 的 `offsetWidth/offsetHeight`。阴影和外围 padding 已按用户要求去掉，所以这个尺寸就是卡片本身，原生窗口边框紧贴卡片。Python 侧会向上取整、限制最小尺寸和屏幕最大尺寸，再调用 `setFixedSize()` 并重新顶部居中。
 
 M1 的关键尺寸为：
 
 ```text
-stage padding：16px
+stage padding：0（不再留阴影 padding）
 卡片最大 CSS 宽度：560px
 Python 原生窗口最大宽度：600px
 卡片最小高度：54px
@@ -332,7 +335,7 @@ Python 原生窗口最大宽度：600px
 关闭按钮：24×24px
 ```
 
-如果后续继续增大阴影模糊半径，需要同步增大 `.stage` padding；否则原生窗口边缘会裁掉阴影。
+卡片不再有阴影和 `backdrop-filter` 模糊，背景改为接近不透明（浅色 0.97 / 深色 0.97），靠 1px 边框区分层次；进出场动画只做透明度变化，避免位移被窗口边缘裁掉。
 
 ---
 
@@ -430,7 +433,7 @@ Windows 下还可以通过 ctypes 补充扩展样式，例如 `WS_EX_NOACTIVATE`
 - `WS_EX_NOACTIVATE` 只表示不抢激活和焦点，不代表鼠标点击会穿透到下层窗口。
 - `Qt.WindowTransparentForInput`、顶层 `WA_TransparentForMouseEvents` 或 `WS_EX_TRANSPARENT` 会让整个窗口/控件子树不接收鼠标事件，关闭按钮也会失效。
 - Win32 分层窗口在特定绘制路径下支持按 color-key 或 alpha=0 区域穿透，但 Qt + QWebEngine/Chromium 的合成结果不能简单等同于“CSS 透明区域自动穿透”。
-- M1 接受卡片外围 16px 阴影 padding 仍属于窗口命中区域。M2 优先通过“一通知一窗口、控制阴影 padding、窗口尺寸紧贴卡片”降低遮挡；只有在确实需要大透明区域时，再评估 `setMask()`/`SetWindowRgn()` 或基于鼠标位置动态切换穿透样式。
+- 阴影 padding 已去掉：卡片外围没有透明区域，窗口命中区域就是卡片本身。
 
 ### 7.2 宽度自适应闭环
 
@@ -467,7 +470,7 @@ Windows 下还可以通过 ctypes 补充扩展样式，例如 `WS_EX_NOACTIVATE`
 Python 最大窗口宽度：600px
 前端卡片最大宽度：560px
 屏幕左右安全边距：12px
-顶部边距：12px
+顶部边距：48px（`ToastWindow.TOP_MARGIN`，留出位置避免压住浏览器、IDE 等软件的工具栏）
 短文本：按内容收缩
 长文本：M1 先单行省略；M2 再根据通知类型决定是否允许正文换行到 2～3 行
 ```
@@ -476,24 +479,17 @@ M1 为了实现“紧凑长条”，标题和正文都使用单行省略，并�
 
 旧项目里的跑马灯适合极短胶囊，但通知中心通常有标题和正文，第一版不建议一上来做跑马灯。
 
-### 7.3 多条通知堆叠
+### 7.3 单窗口替换（M3-2 起）
 
-`ToastManager` 维护：
+`ToastManager` 只维护一个 `ToastWindow` 实例和当前显示的那条通知：
 
-- 当前可见窗口列表。
-- 等待队列。
-- 每条通知所在屏幕和纵向偏移。
-- 最大可见数量，例如 3。
-- 同应用、同标题、同正文的合并规则。
+- 窗口实例只创建一次，之后一直复用（包括被关闭之后）。
+- 新通知到达时直接 `present()` 替换内容，旧通知立刻消失：不播放离场动画，也不另开窗口往下排。
+- 没有等待队列：同一轮快照里到达多条时，只有最后一条会留在屏幕上。
+- 告示（弹窗次数过多）还在等用户选择时，普通通知不会把它顶掉，直接丢弃。
+- 关闭和自动消失只隐藏窗口，不销毁实例；退出时由 `ToastManager.shutdown()` 立即销毁窗口，再释放共享 profile。
 
-堆叠位置：
-
-```text
-top = screen.availableGeometry().top() + 12
-每条窗口的 y = top + 前面窗口高度之和 + gap * 序号
-```
-
-某条通知关闭后，其余窗口应平滑上移，而不是瞬间跳动。
+因此 `ToastManager` 不再维护可见列表、等待队列和堆叠偏移，`--max-visible` 参数已删除。
 
 ### 7.4 自动消失时间
 
@@ -580,7 +576,7 @@ M1 为了快速验证闭环，卡片模板、主题变量和尺寸上报都放�
 
 - `components/NotificationCard.vue`：单条卡片。
 - `composables/useCardSize.js`：ResizeObserver 和尺寸上报。
-- `styles/theme.css`：颜色、圆角、阴影、浅色/深色变量。
+- `styles/theme.css`：颜色、圆角、浅色/深色变量（阴影已移除）。
 
 暂时不需要复杂的前端状态管理库。每个原生窗口只展示一条通知，Vue 内部只维护当前卡片和退场状态。
 
@@ -641,23 +637,23 @@ uv run python -m pyisland_toast --debug-bounds
 - 托盘新增可勾选的“免打扰”项（`TrayController.doNotDisturbToggled` / `set_do_not_disturb`）。开启后 `NotifyPolicy` 对所有新通知返回 `quiet`：轮询和去重照常进行，只是不弹横幅；托盘提示会显示“免打扰已开启”。
 - 免打扰和静默期间到达的通知**不会补弹**：它们已经进入去重基线，关掉开关后只展示之后新出现的通知。
 - 限流：`notify_policy.py` 按来源分组（`source_key()` 优先应用名，因为无包身份通知的 `app_id` 每条都不同），默认 **10 秒内 5 条** 触发；已有通知的内容更新（`count=False`）不计入，避免进度类通知的频繁更新被误判成刷屏。
-- 触发后：丢弃该条通知、移除队列里同来源的排队项、清掉已显示的同来源横幅，并弹出一条 sticky 告示——
+- 触发后：丢弃该条通知，并在这个窗口里直接换成一条 sticky 告示（旧通知立刻消失）——
   - 标题：`检测到<来源>弹窗次数过多`
   - 正文：`是否要设为短时间不弹出？`
   - 按钮：`5分钟` / `半小时` / `一小时`（动作 id 为 `mute:5` / `mute:30` / `mute:60`）
+- 告示优先：告示还在等用户选择时，普通通知直接丢弃，不会把告示顶掉（单窗口没有队列，也不补弹）。
 - 告示被直接关掉而没有选时长时，该来源进入 **60 秒冷却**（latch），冷却内不再重复弹告示，到期后恢复正常展示。
 - 按钮点击链路：Vue `handleAction` → `ToastBridge.user_action(id, action_id)` → `ToastWindow.actionTriggered` → `ToastManager._on_action` → `NotifyPolicy.mute_source(key, minutes)`；非 `mute:` 动作只转发 `actionTriggered` 信号，不改策略。
 - 阈值、窗口和冷却目前是常量（`DEFAULT_BURST_THRESHOLD` / `DEFAULT_BURST_WINDOW_S` / `DEFAULT_BURST_COOLDOWN_S`），还没有接到配置文件。
 
 ### 10.2 仍然留给后续的配置项
 
-屏幕来源、最大数量、隐私模式和忽略应用等设置项，先保存在本地 JSON：
+屏幕来源、隐私模式和忽略应用等设置项，先保存在本地 JSON（单窗口之后不再需要 `maxVisible`）：
 
 ```json
 {
   "enabled": true,
   "displayScreen": "cursor",
-  "maxVisible": 3,
   "position": "top-center",
   "autoDismiss": true,
   "ignoreApps": [],
@@ -726,7 +722,7 @@ Windows 后台任务 + Python COM 服务器的打包和注册复杂度较高，�
 - 通知去重：首次基线、新增、重复快照、删除后重建。
 - 尺寸钳制：超长文本、空文本、极小宽度、屏幕宽度不足。
 - 多屏定位：主屏、副屏、负坐标、任务栏在顶部、屏幕缩放变化。
-- 队列规则：最大可见数、同通知更新、关闭后补位。
+- 单窗口规则：新通知顶掉旧通知、同 key 原地更新、关闭后窗口复用、告示优先。
 
 ### 12.2 集成测试
 
@@ -787,9 +783,9 @@ Windows 后台任务 + Python COM 服务器的打包和注册复杂度较高，�
 - `npm run build` 通过，Python 编译检查通过。
 - 短文本窗口收缩，长文本在最大宽度内单行省略。
 - 标题在上、正文在下，均左对齐。
-- 阴影 padding 已减弱；调试红框可观察原生窗口边界。
+- 调试红框可观察原生窗口边界；阴影 padding 现已去掉（见 7.2）。
 - 关闭按钮可点击；当前未开启整窗鼠标穿透。
-- 注意：卡片外围阴影 padding 仍会参与原生窗口命中，M2 通过单通知窗口和小 padding 降低影响。
+- 注意：M1 时期卡片外围的阴影 padding 会参与原生窗口命中；现已去掉，窗口边框紧贴卡片。
 
 ### M2：WinRT 通知服务、队列与多窗口堆叠（已完成）
 
@@ -830,6 +826,7 @@ Windows 后台任务 + Python COM 服务器的打包和注册复杂度较高，�
 - 假源全链路（真实 WebEngine 窗口）：基线不弹历史通知，3 条显示 + 2 条排队，关闭后补位并全部自动消失。
 - 真机端到端：用 `scripts/send_test_toast.py` 发送 3 条真实通知，同时运行应用，屏幕顶部可正常连续显示三条横幅。
 - 权限撤销后轮询会停止，恢复入口由 M3 托盘提供；win11toast 发出的通知读不到应用信息，详见 6.2 的实测补充。
+- 后续变更：M3-2 起展示方式改为单窗口替换，队列、堆叠和关闭补位已移除（见 7.3 与“M3-2 补充”）。
 
 ### M3：托盘、设置和系统操作
 
@@ -846,15 +843,24 @@ M3-2 已完成（免打扰、同来源刷屏拦截与真实图标）：
 
 - `notify_policy.py`：`NotifyPolicy` 统一决定一条通知要不要弹横幅，返回 `show` / `quiet` / `muted` / `burst`；含免打扰开关、按来源限流（默认 5 条/10 秒）、打断后 60 秒冷却、`mute_source` / `unmute_source` / `reset`，以及 `doNotDisturbChanged` / `burstDetected` / `muteChanged` 信号和 `MUTE_CHOICES`。
 - `icons.py`：`icon_path()` 依次在 `frontend/dist/img`、`frontend/public/img`、`img` 下找 `PyislandLogo.png` / `PyislandLogo.ico`，`icon_data_url()` 转成 Data URL；托盘、启动自检和卡片默认图标都优先用它。
-- `windows/toast_manager.py`：新增 `policy` 参数、`actionTriggered(key, action_id)` 信号和 `show_prompt()`（sticky 告示）；新增通知走 `count=True`，内容更新走 `count=False`；被拦下的通知丢弃并清掉队列里同来源的排队项；告示按钮点击会调用 `policy.mute_source()`。
+- `windows/toast_manager.py`：新增 `policy` 参数、`actionTriggered(key, action_id)` 信号和 `show_prompt()`（sticky 告示）；新增通知走 `count=True`，内容更新走 `count=False`；被拦下的通知丢弃（当时的实现还会清掉队列里同来源的排队项，队列已在 M3-2 补充中移除）；告示按钮点击会调用 `policy.mute_source()`。
 - `tray.py` / `app.py` / 桥接 / 前端：托盘加可勾选“免打扰”并同步 tooltip；`app.py` 创建策略并与托盘双向接线，打印 `[policy]` / `[action]` 事件；`ToastBridge` 新增 `userActionRequested` 与 `user_action` slot；`App.vue` 解析并渲染 payload 里的 `actions`，点击后回调桥接再走关闭流程。
 - `notifications/models.py`：`NotificationItem` 新增 `actions` 字段，`to_payload()` 优先使用自定义按钮，为空时仍回退到默认“关闭”。
 - 测试：新增 `tests/test_notify_policy.py`、`tests/test_icons.py`，`tests/test_toast_manager.py` 增加策略集成测试，`tests/test_controller.py` 增加托盘免打扰测试；全套 150 项通过。
 - 真机验证：`--source winrt --check` 期间用 `scripts/send_test_toast.py --count 8 --delay 0.3` 连发 8 条，日志依次出现 `shown` ×3、`queued`、`[policy] 检测到 未知应用 弹窗次数过多（5 条），已打断并弹出告示`、`shown=prompt:未知应用`；点击“一小时”后输出 `[action] prompt:未知应用 -> mute:60` 与 `[policy] 未知应用 已设为短时间不弹出`，告示随即关闭。
 
+M3-2 补充（单窗口替换与共享 WebEngine profile）：
+
+- 展示方式改为全局单窗口：新通知直接替换同一窗口里的内容，旧通知立刻消失；等待队列、堆叠偏移、关闭补位和 `--max-visible` 全部移除（见 7.3）。
+- 新增 `windows/webengine_profile.py`：应用级共享的 off-the-record profile（`NoPersistentCookies` + `NoCache`），窗口只创建 page；提供 `destroy_object()`（用 `shiboken6.delete` 立即销毁）和 `release_profile()`。
+- 修复 Qt WebEngine 警告 `Release of profile requested but WebEnginePage still not deleted`：以前每个窗口各建一个 profile，窗口销毁时 profile 先于 page 被删，每关一个窗口就打一条；现在退出时先 `ToastManager.shutdown()` 立即销毁窗口（连带 page），再在 `main()` 的 `finally` 里释放 profile。
+- `ToastWindow.present()` 复用窗口时重置 `_closed_emitted`；`_on_close_finished()` 只在 `_closing` 为真时关闭，避免迟到的离场回调把刚替换上来的新通知关掉；前端 `handlePresent()` 先 `clearCloseTimer()` 取消上一条遗留的关闭回调。
+- 告示优先：告示还在等用户选择时，普通通知直接丢弃，不会把告示顶掉。
+- 验证：`compileall` 通过；`unittest` 150 项通过；真机连发 8 条，日志为 `shown` → `dismissed` → `shown` …（`visible` 始终不超过 1），告示照常弹出并可点击静默，stderr 不再出现 profile 警告。
+
 M3 剩余范围：
 
-- 本地 JSON 配置：屏幕来源、最大数量、隐私模式、忽略应用。
+- 本地 JSON 配置：屏幕来源、隐私模式、忽略应用。
 - 支持“仅隐藏”和“删除系统通知”两种关闭行为（动作接口 `user_action` 已在 M3-2 就位）。
 - 可选：打开来源应用、复制验证码等自定义动作。
 - 日志中不记录通知正文。
@@ -869,7 +875,7 @@ M3 剩余范围：
 
 ### M5：体验优化
 
-- 进场、退场、堆叠位移动画。
+- 进场与退场动画。
 - 深色/浅色主题和系统主题跟随。
 - 全屏应用免打扰。
 - 异常监控和自动恢复。
@@ -927,10 +933,11 @@ M3 建议顺序：
 1. 最小托盘：暂停/恢复监听、权限状态、打开通知设置、退出并清理轮询线程与 WebEngine 进程。（已完成，见 `controller.py` / `tray.py`）
 2. 启动自检：win11toast 发一条“Pytoast正在运行”，并确认自己的通知源能读回它。（已完成，见 `startup_check.py`）
 3. 托盘免打扰 + 同来源刷屏拦截与告示 + `user_action` 动作接口。（已完成，见 `notify_policy.py` / `icons.py`）
-4. 本地 JSON 配置：屏幕来源、最大数量、隐私模式、忽略应用。
-5. 明确“仅隐藏”和“删除系统通知”两个关闭语义（`user_action` 桥接接口已就位）。
-6. 前端拆分 `NotificationCard.vue`、`useCardSize.js`、`theme.css`，并显示时间戳。
-7. 覆盖 12.3 的真机矩阵。
+4. 单窗口替换 + 应用级共享 WebEngine profile。（已完成，见 7.3 与 `windows/webengine_profile.py`）
+5. 本地 JSON 配置：屏幕来源、隐私模式、忽略应用。
+6. 明确“仅隐藏”和“删除系统通知”两个关闭语义（`user_action` 桥接接口已就位）。
+7. 前端拆分 `NotificationCard.vue`、`useCardSize.js`、`theme.css`，并显示时间戳。
+8. 覆盖 12.3 的真机矩阵。
 
 ---
 

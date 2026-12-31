@@ -1,6 +1,6 @@
 """ToastManager 单元测试：使用不依赖 WebEngine 的假窗口。
 
-验证基线、排队、堆叠偏移、关闭补位、原地更新和仅隐藏横幅的关闭语义，
+验证基线、单窗口替换（新通知立刻顶掉旧通知）、原地更新、仅隐藏横幅的关闭语义，
 以及接入通知策略后的免打扰、限流告示和静默按钮。
 """
 
@@ -59,12 +59,12 @@ class FakeWindow(QObject):
     contentResized = Signal(int, int)
     actionTriggered = Signal(str, str)
 
-    def __init__(self, height: int = 60) -> None:
+    def __init__(self, height: int = 60, close_log: list[str] | None = None) -> None:
         super().__init__()
         self.payloads: list[dict] = []
         self.offsets: list[tuple[int, bool]] = []
         self.dismiss_requests = 0
-        self.deleted = False
+        self._close_log = close_log if close_log is not None else []
         self._height = height
         self._screen = None
 
@@ -91,11 +91,9 @@ class FakeWindow(QObject):
     def current_screen(self):
         return self._screen
 
-    def height(self) -> int:
-        return self._height
-
-    def deleteLater(self) -> None:  # noqa: N802 - 模拟 QWidget 接口
-        self.deleted = True
+    def close(self) -> bool:  # noqa: A003 - 模拟 QWidget 接口
+        self._close_log.append("close")
+        return True
 
     # ---- 测试辅助 ----
 
@@ -119,15 +117,15 @@ class FakeWindow(QObject):
 class ToastManagerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.windows: list[FakeWindow] = []
-        self.manager = ToastManager(
-            self._factory,
-            max_visible=3,
-            gap=10,
-            screen_mode="primary",
-        )
+        self.close_log: list[str] = []
+        self.shown: list[str] = []
+        self.dismissed: list[str] = []
+        self.manager = ToastManager(self._factory, screen_mode="primary")
+        self.manager.shown.connect(self.shown.append)
+        self.manager.dismissed.connect(self.dismissed.append)
 
     def _factory(self) -> FakeWindow:
-        window = FakeWindow()
+        window = FakeWindow(close_log=self.close_log)
         self.windows.append(window)
         return window
 
@@ -139,7 +137,6 @@ class ToastManagerTests(unittest.TestCase):
         self.assertTrue(diff.baseline)
         self.assertEqual(self.windows, [])
         self.assertEqual(self.manager.visible_count, 0)
-        self.assertEqual(self.manager.queued_count, 0)
 
     def test_repeated_snapshot_does_not_create_windows(self) -> None:
         self.manager.handle_snapshot([make_item(1)])
@@ -157,8 +154,9 @@ class ToastManagerTests(unittest.TestCase):
 
         self.assertTrue(diff.baseline)
         self.assertEqual(self.manager.visible_count, 1)
+        self.assertEqual(self.manager.visible_keys(), [make_item(1).key])
 
-    # ---- 展示 ----
+    # ---- 单窗口替换 ----
 
     def test_new_notification_creates_window_with_payload(self) -> None:
         self.manager.handle_snapshot([])
@@ -176,70 +174,39 @@ class ToastManagerTests(unittest.TestCase):
         self.manager.notify(make_item(1, sticky=True))
         self.assertTrue(self.windows[0].payloads[-1]["sticky"])
 
-    def test_windows_stack_from_top_with_gap(self) -> None:
-        for native_id in (1, 2, 3):
+    def test_new_notification_replaces_old_in_same_window(self) -> None:
+        first = make_item(1)
+        second = make_item(2)
+
+        self.manager.notify(first)
+        self.manager.notify(second)
+
+        # 只有一个窗口，内容被直接替换，旧通知不再往下排。
+        self.assertEqual(len(self.windows), 1)
+        window = self.windows[0]
+        self.assertEqual(len(window.payloads), 2)
+        self.assertEqual(window.payload["id"], second.key)
+        self.assertEqual(self.manager.visible_count, 1)
+        self.assertEqual(self.manager.visible_keys(), [second.key])
+        self.assertEqual(self.dismissed, [first.key])
+        self.assertEqual(self.shown, [first.key, second.key])
+        # 旧通知立刻消失：没有播放离场动画，也没有销毁窗口。
+        self.assertEqual(window.dismiss_requests, 0)
+
+    def test_many_notifications_never_create_second_window(self) -> None:
+        for native_id in range(1, 8):
             self.manager.notify(make_item(native_id))
 
-        # 假窗口高度 60，间距 10。
-        self.assertEqual([window.offset for window in self.windows], [0, 70, 140])
+        self.assertEqual(len(self.windows), 1)
+        self.assertEqual(self.windows[0].payload["id"], make_item(7).key)
+        self.assertEqual(self.manager.visible_keys(), [make_item(7).key])
 
-    def test_offsets_follow_content_resize(self) -> None:
+    def test_single_window_stays_at_top(self) -> None:
         for native_id in (1, 2, 3):
             self.manager.notify(make_item(native_id))
 
         self.windows[0].resize_content(120)
-        self.assertEqual([window.offset for window in self.windows], [0, 130, 200])
-
-    # ---- 队列 ----
-
-    def test_extra_notifications_wait_in_queue(self) -> None:
-        for native_id in (1, 2, 3, 4):
-            self.manager.notify(make_item(native_id))
-
-        self.assertEqual(len(self.windows), 3)
-        self.assertEqual(self.manager.visible_count, 3)
-        self.assertEqual(self.manager.queued_count, 1)
-        self.assertEqual(self.manager.queued_keys(), [make_item(4).key])
-
-    def test_closing_window_refills_queue_and_reflows(self) -> None:
-        for native_id in (1, 2, 3, 4):
-            self.manager.notify(make_item(native_id))
-
-        first = self.windows[0]
-        first.request_dismiss()
-
-        self.assertTrue(first.deleted)
-        self.assertEqual(len(self.windows), 4)
-        self.assertEqual(self.manager.visible_count, 3)
-        self.assertEqual(self.manager.queued_count, 0)
-
-        refilled = self.windows[3]
-        self.assertEqual(refilled.payloads[-1]["id"], make_item(4).key)
-        # 关闭后其余窗口上移，新窗口补到最后。
-        self.assertEqual([window.offset for window in self.windows[1:]], [0, 70, 140])
-
-    def test_queued_notification_can_be_updated(self) -> None:
-        for native_id in (1, 2, 3, 4):
-            self.manager.notify(make_item(native_id))
-
-        self.manager.notify(make_item(4, body="排队中更新"))
-        self.assertEqual(self.manager.queued_count, 1)
-        self.assertEqual(len(self.windows), 3)
-
-        self.windows[0].request_dismiss()
-        self.assertEqual(self.windows[3].payloads[-1]["body"], "排队中更新")
-
-    def test_dismiss_removes_queued_notification(self) -> None:
-        for native_id in (1, 2, 3, 4):
-            self.manager.notify(make_item(native_id))
-
-        self.manager.dismiss(make_item(4).key)
-        self.assertEqual(self.manager.queued_count, 0)
-        self.assertEqual(len(self.windows), 3)
-
-    def test_dismiss_unknown_key_is_harmless(self) -> None:
-        self.manager.dismiss("not-exist")
-        self.assertEqual(self.windows, [])
+        self.assertEqual(self.windows[0].offset, 0)
 
     # ---- 更新与关闭语义 ----
 
@@ -250,6 +217,7 @@ class ToastManagerTests(unittest.TestCase):
         self.assertEqual(len(self.windows), 1)
         self.assertEqual(len(self.windows[0].payloads), 2)
         self.assertEqual(self.windows[0].payloads[-1]["body"], "新正文")
+        self.assertEqual(self.dismissed, [])
 
     def test_snapshot_update_and_removal(self) -> None:
         self.manager.handle_snapshot([make_item(1)])
@@ -262,13 +230,40 @@ class ToastManagerTests(unittest.TestCase):
         self.manager.handle_snapshot([])
         self.assertEqual(self.windows[0].dismiss_requests, 1)
         self.assertEqual(self.manager.visible_count, 0)
+        self.assertEqual(self.dismissed, [make_item(1).key])
 
-    def test_dismiss_all_hides_every_window(self) -> None:
-        for native_id in (1, 2):
-            self.manager.notify(make_item(native_id))
+    def test_window_is_reused_after_close(self) -> None:
+        self.manager.notify(make_item(1))
+        window = self.windows[0]
+        window.request_dismiss()
+        self.assertEqual(self.manager.visible_count, 0)
 
+        self.manager.notify(make_item(2))
+
+        # 窗口实例没有被销毁，下一条通知继续复用它。
+        self.assertEqual(len(self.windows), 1)
+        self.assertTrue(self.manager.has_window)
+        self.assertEqual(window.payload["id"], make_item(2).key)
+        self.assertEqual(self.manager.visible_keys(), [make_item(2).key])
+
+    def test_dismiss_only_affects_current_notification(self) -> None:
+        self.manager.notify(make_item(1))
+        self.manager.dismiss(make_item(2).key)
+        self.assertEqual(self.windows[0].dismiss_requests, 0)
+
+        self.manager.dismiss(make_item(1).key)
+        self.assertEqual(self.windows[0].dismiss_requests, 1)
+        self.assertEqual(self.manager.visible_count, 0)
+
+    def test_dismiss_unknown_key_is_harmless(self) -> None:
+        self.manager.dismiss("not-exist")
+        self.assertEqual(self.windows, [])
+
+    def test_dismiss_all_hides_current_notification(self) -> None:
+        self.manager.notify(make_item(1))
         self.manager.dismiss_all()
-        self.assertEqual([window.dismiss_requests for window in self.windows], [1, 1])
+
+        self.assertEqual(self.windows[0].dismiss_requests, 1)
         self.assertEqual(self.manager.visible_count, 0)
 
     def test_double_close_is_ignored(self) -> None:
@@ -277,7 +272,42 @@ class ToastManagerTests(unittest.TestCase):
 
         window.request_dismiss()
         window.request_dismiss()
+
         self.assertEqual(self.manager.visible_count, 0)
+        self.assertEqual(self.dismissed, [make_item(1).key])
+
+    # ---- 告示优先 ----
+
+    def test_prompt_is_not_replaced_by_normal_notification(self) -> None:
+        self.manager.show_prompt("app", "测试应用", 5)
+        prompt_key = self.manager.visible_keys()[0]
+
+        self.manager.notify(make_item(1))
+
+        self.assertEqual(self.manager.visible_keys(), [prompt_key])
+        self.assertEqual(len(self.windows[0].payloads), 1)
+
+    # ---- 退出清理 ----
+
+    def test_shutdown_destroys_window_and_is_idempotent(self) -> None:
+        self.manager.notify(make_item(1))
+        window = self.windows[0]
+
+        self.manager.shutdown()
+
+        self.assertFalse(self.manager.has_window)
+        self.assertEqual(self.manager.visible_count, 0)
+        self.assertEqual(self.close_log, ["close"])
+
+        deleted = False
+        try:
+            window.objectName()
+        except RuntimeError:
+            deleted = True
+        self.assertTrue(deleted, "窗口应该已被立即销毁")
+
+        # 重复调用不应报错。
+        self.manager.shutdown()
 
 
 class PolicyIntegrationTests(unittest.TestCase):
@@ -294,8 +324,6 @@ class PolicyIntegrationTests(unittest.TestCase):
         )
         self.manager = ToastManager(
             self._factory,
-            max_visible=3,
-            gap=10,
             screen_mode="primary",
             policy=self.policy,
         )
@@ -312,6 +340,10 @@ class PolicyIntegrationTests(unittest.TestCase):
         return window
 
     @property
+    def window(self) -> FakeWindow:
+        return self.windows[0]
+
+    @property
     def source(self) -> str:
         return source_key(make_item(1))
 
@@ -319,12 +351,10 @@ class PolicyIntegrationTests(unittest.TestCase):
     def prompt_key(self) -> str:
         return f"{PROMPT_KEY_PREFIX}{self.source}"
 
-    def _prompt_windows(self) -> list[FakeWindow]:
-        return [
-            window
-            for window in self.windows
-            if str(window.payload["id"]).startswith(PROMPT_KEY_PREFIX)
-        ]
+    def _is_prompt(self) -> bool:
+        return bool(self.windows) and str(self.window.payload["id"]).startswith(
+            PROMPT_KEY_PREFIX
+        )
 
     # ---- 免打扰 ----
 
@@ -350,12 +380,12 @@ class PolicyIntegrationTests(unittest.TestCase):
     def test_burst_replaces_banner_with_prompt(self) -> None:
         self.manager.handle_snapshot([make_item(1), make_item(2), make_item(3)])
 
-        # 前两条正常展示，第三条触发限流，换成一条告示。
-        self.assertEqual(self.manager.visible_count, 3)
-        prompts = self._prompt_windows()
-        self.assertEqual(len(prompts), 1)
+        # 第三条触发限流：同一个窗口里直接换成告示。
+        self.assertEqual(len(self.windows), 1)
+        self.assertTrue(self._is_prompt())
+        self.assertEqual(self.manager.visible_keys(), [self.prompt_key])
 
-        payload = prompts[0].payload
+        payload = self.window.payload
         self.assertEqual(payload["id"], self.prompt_key)
         self.assertEqual(payload["title"], PROMPT_TITLE.format(name="测试应用"))
         self.assertEqual(payload["body"], PROMPT_BODY)
@@ -369,21 +399,25 @@ class PolicyIntegrationTests(unittest.TestCase):
             ["5分钟", "半小时", "一小时"],
         )
 
-    def test_prompt_appears_only_once_per_source(self) -> None:
+    def test_prompt_stays_until_user_acts(self) -> None:
         self.manager.handle_snapshot([make_item(1), make_item(2), make_item(3)])
+        prompt_payloads = len(self.window.payloads)
+
         self.manager.handle_snapshot(
             [make_item(native_id) for native_id in (1, 2, 3, 4, 5)]
         )
 
-        self.assertEqual(len(self._prompt_windows()), 1)
+        # 告示不会被后续通知顶掉，也不会重复弹出。
+        self.assertTrue(self._is_prompt())
+        self.assertEqual(len(self.window.payloads), prompt_payloads)
 
     def test_updates_do_not_trigger_prompt(self) -> None:
         self.manager.handle_snapshot([make_item(1)])
         for index in range(5):
             self.manager.handle_snapshot([make_item(1, body=f"更新 {index}")])
 
-        self.assertEqual(self._prompt_windows(), [])
-        self.assertEqual(self.windows[0].payload["body"], "更新 4")
+        self.assertFalse(self._is_prompt())
+        self.assertEqual(self.window.payload["body"], "更新 4")
 
     def test_other_source_is_not_interrupted(self) -> None:
         other = AppInfo(app_id="other", name="邮件")
@@ -391,56 +425,38 @@ class PolicyIntegrationTests(unittest.TestCase):
             [make_item(1), make_item(2), make_item(3, app=other)]
         )
 
-        self.assertEqual(self._prompt_windows(), [])
-        self.assertEqual(self.manager.visible_count, 3)
+        self.assertFalse(self._is_prompt())
+        self.assertEqual(self.manager.visible_keys(), [make_item(3, app=other).key])
 
     # ---- 告示按钮 ----
 
     def test_prompt_button_mutes_source(self) -> None:
         self.manager.handle_snapshot([make_item(1), make_item(2), make_item(3)])
-        self._prompt_windows()[0].click_action("mute:30", self.prompt_key)
+        self.window.click_action("mute:30", self.prompt_key)
 
         self.assertEqual(self.actions, [(self.prompt_key, "mute:30")])
         self.assertTrue(self.policy.is_muted(self.source))
         self.assertEqual(self.policy.muted_remaining(self.source), 1800)
 
-        # 静默期间该来源不再新增横幅：2 条横幅 + 1 条告示。
+        # 前端点完按钮会关闭卡片；之后该来源不再弹横幅。
+        self.window.request_dismiss()
+        payloads = len(self.window.payloads)
         self.manager.handle_snapshot(
             [make_item(native_id) for native_id in (1, 2, 3, 6)]
         )
-        self.assertEqual(len(self.windows), 3)
-
-    def test_prompt_button_drops_queued_items(self) -> None:
-        policy = NotifyPolicy(
-            burst_threshold=10, burst_window_s=10.0, clock=self.clock
-        )
-        manager = ToastManager(
-            self._factory,
-            max_visible=3,
-            gap=10,
-            screen_mode="primary",
-            policy=policy,
-        )
-        manager.handle_snapshot([])
-        manager.handle_snapshot([make_item(native_id) for native_id in (1, 2, 3, 4)])
-        self.assertEqual(manager.queued_count, 1)
-
-        policy.mute_source(self.source, 5)
-        manager.handle_snapshot(
-            [make_item(native_id) for native_id in (1, 2, 3, 4, 5)]
-        )
-        self.assertEqual(manager.queued_count, 0)
+        self.assertEqual(len(self.window.payloads), payloads)
+        self.assertEqual(self.manager.visible_count, 0)
 
     def test_unknown_action_does_not_mute(self) -> None:
         self.manager.handle_snapshot([make_item(1), make_item(2), make_item(3)])
-        self._prompt_windows()[0].click_action("close", self.prompt_key)
+        self.window.click_action("close", self.prompt_key)
 
         self.assertEqual(self.actions, [(self.prompt_key, "close")])
         self.assertFalse(self.policy.is_muted(self.source))
 
     def test_action_on_normal_card_only_emits(self) -> None:
         self.manager.handle_snapshot([make_item(1)])
-        self.windows[0].click_action("close", make_item(1).key)
+        self.window.click_action("close", make_item(1).key)
 
         self.assertEqual(self.actions, [(make_item(1).key, "close")])
         self.assertFalse(self.policy.is_muted(self.source))
@@ -454,6 +470,7 @@ class PolicyIntegrationTests(unittest.TestCase):
         self.manager.handle_snapshot([make_item(1), make_item(2)])
         # 静默期间到达的通知同样不会补弹。
         self.assertEqual(self.manager.visible_count, 1)
+        self.assertEqual(self.manager.visible_keys(), [make_item(2).key])
 
 
 if __name__ == "__main__":

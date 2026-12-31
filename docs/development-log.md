@@ -270,3 +270,92 @@
 3. 前端拆分 `NotificationCard.vue`、`useCardSize.js`、`theme.css`，并显示时间戳。
 4. 覆盖技术方案 12.3 的真机矩阵，同时确认告示卡片的按钮排版。
 
+## 2026-12-31：M3-2 补充 单窗口替换与共享 WebEngine profile
+
+### 触发原因
+
+- 真机运行时 Qt WebEngine 反复打印 `Release of profile requested but WebEnginePage still not deleted. Expect troubles !`（每销毁一个窗口一条）。原因是每个 `ToastWindow` 各建一个 `QWebEngineProfile(self)`，窗口销毁时 profile 先于 page 被删。
+- 用户同时要求改变展示方式：新通知不再往旧通知下面排，而是在同一个窗口里显示，旧通知立刻消失。
+
+### 本次完成
+
+- 新增 `pyisland_toast/windows/webengine_profile.py`：
+  - `shared_profile()`：应用级共享的 off-the-record profile（`NoPersistentCookies` + `NoCache`），窗口只创建 page。
+  - `destroy_object()`：用 `shiboken6.delete` 立即销毁 Qt 对象（`deleteLater()` 在事件循环退出后不会被处理）。
+  - `release_profile()`：在所有窗口销毁之后释放 profile。
+- 重写 `pyisland_toast/windows/toast_manager.py` 为单窗口模型：
+  - 只维护一个窗口实例和当前通知；新 key 直接 `present()` 替换内容并发出 `dismissed(旧 key)` + `shown(新 key)`，不播离场动画、不销毁窗口。
+  - 移除等待队列、堆叠偏移、关闭补位、`max_visible` / `gap` 参数和 `queued` 信号；新增 `current_key` / `current_item` / `has_window` 与 `shutdown()`。
+  - 告示优先：告示还在等用户选择时，普通通知直接丢弃，不会把告示顶掉。
+  - 窗口关闭后保留实例，下次通知继续复用。
+- `windows/toast_window.py`：改用共享 profile；`present()` 复用时重置 `_closed_emitted`；`_on_close_finished()` 只在 `_closing` 为真时关闭，避免迟到的离场回调关掉刚替换上来的新通知。
+- `frontend/src/App.vue`：`handlePresent()` 先 `clearCloseTimer()`，取消上一条遗留的关闭回调。
+- `app.py`：删除 `--max-visible`；检查模式不再打印 `queued`；退出时先 `manager.shutdown()`（demo 模式销毁窗口），再在 `main()` 的 `finally` 里 `release_profile()`；假源演示间隔从 700ms 调到 1500ms，方便看清连续替换。
+- `tests/test_toast_manager.py` 按单窗口语义重写：替换、只创建一个窗口、偏移恒为 0、关闭后复用、告示优先、退出销毁与幂等，以及策略集成测试。
+- 文档同步：README、技术方案（2.1、2.2、7.3、10.1、10.2、12.1、13、15）与本日志。
+
+### 已验证
+
+- `python -m compileall pyisland_toast tests scripts` 通过。
+- `python -m unittest discover -s tests`：150 项全部通过。
+- `npm run build` 成功。
+- 真机（`--source winrt --check --check-seconds 24 --interval 1 --no-startup-toast`，期间 `scripts/send_test_toast.py --count 8 --delay 0.3`）：
+  - 日志为 `shown` → `dismissed` → `shown` …，`visible` 始终不超过 1，没有 `queued`；
+  - 第 5 条触发限流后窗口里直接换成告示，点击“5分钟”输出 `[action] prompt:未知应用 -> mute:5` 与 `[policy] 未知应用 已设为短时间不弹出`；
+  - **stderr 为空，profile 警告不再出现**。
+- 测试通知已用 `scripts/send_test_toast.py --clear --app-id Python` 清理。
+
+### 当前实现边界
+
+- 同一时间只显示最新一条：同一轮快照里到达多条时，只有最后一条会留在屏幕上，没有补弹。
+- 告示在等待选择期间会丢弃普通通知（避免告示被顶掉），选择或关闭之后恢复正常。
+- 共享 profile 是 off-the-record 的，不落盘 cookie 和缓存；多个窗口之间的隔离不再由 profile 提供（本项目只有一个窗口）。
+- 退出阶段依赖 `shiboken6.delete` 立即销毁窗口；若该调用失败会退回 `deleteLater()`，此时解释器收尾阶段仍可能打印 profile 警告。
+- 替换是内容瞬切，没有做交叉淡入淡出；旧通知的离场动画不再播放。
+
+### 下一步
+
+1. 本地 JSON 配置：屏幕来源、隐私模式、忽略应用；顺便把限流阈值和免打扰状态持久化。
+2. 明确“仅隐藏”和“删除系统通知”两个关闭语义（`user_action` 桥接接口已就位）。
+3. 前端拆分 `NotificationCard.vue`、`useCardSize.js`、`theme.css`，并显示时间戳。
+4. 覆盖技术方案 12.3 的真机矩阵。
+
+## 2026-12-31：卡片紧贴窗口边框，去掉阴影与模糊
+
+### 本次完成
+
+- `frontend/src/App.vue`：
+  - `.stage` 去掉 16px padding 和 `--stage-padding`，`max-width` 直接等于卡片最大宽度；原生窗口边框现在紧贴卡片，不再多占一圈屏幕面积。
+  - 卡片去掉 `box-shadow` 和 `backdrop-filter: blur()`，背景改为接近不透明（浅色/深色都是 0.97），保留 1px 边框和圆角。
+  - 进出场动画只保留透明度变化（去掉 `translateY` 和 `scale`），避免位移被窗口边缘裁掉。
+- 文档同步：技术方案 2.2、7.1、7.2、M1 验收和前端拆分计划里的阴影描述。
+
+### 已验证
+
+- `npm run build` 成功。
+- `--source demo --check` 上报尺寸从 `570x89` 变为 `538x57`，正好少掉四周各 16px 的阴影 padding。
+- `python -m unittest discover -s tests`：150 项通过（本次只改前端样式和文档）。
+
+### 当前实现边界
+
+- 卡片没有阴影，靠 1px 边框区分层次；深浅色主题下背景都接近不透明。
+- 圆角四角是透明像素，但窗口命中区域仍是整个矩形（没有做 Region 裁剪）。
+- 窗口距屏幕顶部仍是 12px（`TOP_MARGIN`），这次没有改。
+
+## 2026-12-31：顶部边距从 12px 调到 48px
+
+### 本次完成
+
+- 用户反馈通知窗口太靠近屏幕上边缘，会挡住浏览器、IDE 等软件的工具栏。
+- `pyisland_toast/windows/toast_window.py` 的 `TOP_MARGIN` 从 12 改为 48，并补了注释说明原因；技术方案 7.2 的关键尺寸同步。
+
+### 已验证
+
+- 用 `top_center_rect()` 直接计算：主屏可用区域 `(0,0,1536x912)`、卡片 `538x57` 时，窗口矩形为 `(499,48,538x57)`，顶部从 12px 下移到 48px。
+- `python -m unittest discover -s tests`：150 项通过；`--source demo --check` 正常上报 `538x57`。
+
+### 当前实现边界
+
+- 边距仍是代码里的常量，没有命令行参数；想再调直接改 `TOP_MARGIN`。
+- `top_center_rect()` 内部也用同一个 `top_margin` 做宽高钳制（左右各减一次），边距调大后极窄屏幕上的最大宽度会跟着变小；本机 1536 宽下窗口最大 600px，不受影响。
+

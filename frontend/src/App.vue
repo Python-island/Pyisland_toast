@@ -79,6 +79,10 @@ function normalizeActions(raw) {
 }
 
 async function handlePresent(payload) {
+  // 新通知直接顶掉旧通知：如果上一条还在播离场动画，取消它的关闭回调，
+  // 否则窗口会在新内容刚显示时又被关掉。
+  clearCloseTimer()
+
   let data = payload
   if (typeof payload === 'string') {
     try {
@@ -194,14 +198,13 @@ onBeforeUnmount(() => {
 <style scoped>
 .stage {
   --card-max-width: 560px;
-  --stage-padding: 16px;
 
+  /* 不留阴影 padding：原生窗口边框紧贴卡片，减少被窗口占掉的屏幕面积。 */
   width: max-content;
-  max-width: calc(var(--card-max-width) + var(--stage-padding) * 2);
-  padding: var(--stage-padding);
+  max-width: var(--card-max-width);
 
-  --card-bg: rgba(255, 255, 255, 0.94);
-  --card-border: rgba(15, 23, 42, 0.08);
+  --card-bg: rgba(255, 255, 255, 0.97);
+  --card-border: rgba(15, 23, 42, 0.1);
   --title-color: #151821;
   --body-color: #5b6472;
   --close-color: #687083;
@@ -212,15 +215,12 @@ onBeforeUnmount(() => {
   --action-border: rgba(47, 111, 237, 0.22);
   --action-hover-color: #1d4fd0;
   --action-hover-bg: rgba(47, 111, 237, 0.16);
-  --card-shadow:
-    0 4px 14px rgba(15, 23, 42, 0.13),
-    0 1px 2px rgba(15, 23, 42, 0.08);
 }
 
 @media (prefers-color-scheme: dark) {
   .stage {
-    --card-bg: rgba(24, 25, 30, 0.94);
-    --card-border: rgba(255, 255, 255, 0.09);
+    --card-bg: rgba(24, 25, 30, 0.97);
+    --card-border: rgba(255, 255, 255, 0.12);
     --title-color: #ffffff;
     --body-color: rgba(240, 243, 250, 0.74);
     --close-color: rgba(255, 255, 255, 0.52);
@@ -231,9 +231,6 @@ onBeforeUnmount(() => {
     --action-border: rgba(110, 168, 254, 0.28);
     --action-hover-color: #cfe1ff;
     --action-hover-bg: rgba(110, 168, 254, 0.24);
-    --card-shadow:
-      0 5px 16px rgba(0, 0, 0, 0.3),
-      0 1px 2px rgba(0, 0, 0, 0.22);
   }
 }
 
@@ -249,8 +246,6 @@ onBeforeUnmount(() => {
   background: var(--card-bg);
   border: 1px solid var(--card-border);
   border-radius: 15px;
-  box-shadow: var(--card-shadow);
-  backdrop-filter: blur(18px);
 }
 
 .card__icon {
@@ -361,20 +356,14 @@ onBeforeUnmount(() => {
   height: 14px;
 }
 
+/* 卡片紧贴窗口边缘，进出场只做透明度变化，避免位移被窗口裁掉。 */
 .toast-enter-active,
 .toast-leave-active {
-  transition:
-    opacity 220ms ease,
-    transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  transition: opacity 220ms ease;
 }
 
-.toast-enter-from {
-  opacity: 0;
-  transform: translateY(-10px) scale(0.985);
-}
-
+.toast-enter-from,
 .toast-leave-to {
   opacity: 0;
-  transform: translateY(-6px) scale(0.985);
 }
 </style>

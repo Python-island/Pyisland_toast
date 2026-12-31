@@ -1,19 +1,19 @@
 # Pyisland Toast（Windows 顶部通知岛）
 
 把 Windows 通知中心里的 Toast 读出来，在屏幕顶部弹成圆角横幅——类似手机顶部那种通知岛。
-一条通知一个原生窗口，最多同时堆 3 条，其余排队，关闭后自动补位，宽度随内容自适应。
+整个应用只有一个顶部窗口：新通知出现时旧通知立刻消失、直接换成新内容，宽度随内容自适应。
 
 > 技术栈：Python 3.14、PySide6 6.12.1、Qt WebEngine、QWebChannel、Vue 3 + Vite、WinRT `UserNotificationListener`、win11toast。
 
 ## 现在能做什么
 
 - 读取 Windows 通知中心的真实 Toast，在屏幕顶部弹出横幅（默认跟随鼠标所在屏幕）。
-- 最多同时显示 3 条并按屏幕分组堆叠，超出的进入队列，关闭一条后其余上移补位。
+- 只有一个顶部窗口：新通知到达时立刻顶掉旧通知，不往下堆叠，也没有等待队列。
 - 托盘菜单：状态、暂停/继续监听、免打扰开关、检查通知权限、打开通知设置、退出。
-- 同来源刷屏拦截：10 秒内同一来源满 5 条就直接打断，并弹出告示“检测到 xxx 弹窗次数过多，是否要设为短时间不弹出”，可选 5分钟 / 半小时 / 一小时。
+- 同来源刷屏拦截：10 秒内同一来源满 5 条就直接打断，并弹出告示“检测到 xxx 弹窗次数过多，是否要设为短时间不弹出”，可选 5分钟 / 半小时 / 一小时；告示在等你选择时不会被普通通知顶掉。
 - 启动自检：启动时发一条“Pytoast正在运行”，并确认自己的通知源能读回它——既是提示，也是链路自检。
 - 托盘、启动自检通知和卡片默认图标都用 `frontend/public/img/` 里的 `PyislandLogo`。
-- 没有真实通知时可以用假源演示排队与堆叠（`--source fake`）。
+- 没有真实通知时可以用假源演示连续替换（`--source fake`）。
 
 ## 开发进度
 
@@ -24,7 +24,8 @@
 | M2 | WinRT 通知源、轮询线程、队列与多窗口堆叠 | 已完成 |
 | M3-1 | 最小托盘、监听控制器、启动自检 | 已完成 |
 | M3-2 | 托盘免打扰、同来源刷屏拦截与告示、真实图标、动作接口 | 已完成 |
-| M3-3 | 本地 JSON 配置（屏幕来源、最大数量、隐私模式、忽略应用） | 未开始 |
+| M3-2 补充 | 单窗口替换（新通知顶掉旧通知）、应用级共享 WebEngine profile | 已完成 |
+| M3-3 | 本地 JSON 配置（屏幕来源、隐私模式、忽略应用） | 未开始 |
 | M3-4 | “仅隐藏”和“删除系统通知”两种关闭语义 | 未开始 |
 | M3-5 | 前端拆分与时间戳显示 | 未开始 |
 | M4 | 打包与分发 | 未开始 |
@@ -66,7 +67,7 @@ uv run python -m pyisland_toast
 | 命令 | 作用 |
 | --- | --- |
 | `uv run python -m pyisland_toast` | 读取真实通知，带托盘 |
-| `uv run python -m pyisland_toast --source fake` | 用内存假源演示排队、堆叠和补位 |
+| `uv run python -m pyisland_toast --source fake` | 用内存假源演示新通知连续替换旧通知 |
 | `uv run python -m pyisland_toast --source demo` | 只显示一条内置示例卡片（M1 行为） |
 | `uv run python -m pyisland_toast --dev` | 加载 Vite 开发服务器，需要先在 `frontend/` 里 `npm run dev` |
 | `uv run python -m pyisland_toast --source fake --check --check-seconds 12` | 自动化检查：打印关键事件后自动退出，不显示托盘 |
@@ -81,7 +82,6 @@ uv run python -m pyisland_toast
 | `--source {winrt,fake,demo}` | `winrt` | 通知来源：真实通知 / 内存假源 / 单条示例 |
 | `--screen {cursor,primary}` | `cursor` | 横幅显示在鼠标所在屏幕还是主屏幕 |
 | `--interval` | `2.0` | 轮询间隔（秒） |
-| `--max-visible` | `3` | 同时显示的最大条数，其余排队 |
 | `--no-request-access` | 关 | 只查询通知权限，不主动弹系统授权框 |
 | `--no-tray` | 关 | 不显示系统托盘图标（`--check` 模式默认不显示） |
 | `--no-startup-toast` | 关 | 启动时不发“Pytoast正在运行”自检通知（仅对 `winrt` 源生效） |
@@ -105,9 +105,9 @@ WinRT UserNotificationListener
         │
         ▼
   NotifyPolicy：免打扰 / 按来源限流（5 条 / 10 秒）/ 临时静默
-        │  触发限流时丢弃通知并弹一条 sticky 告示
+        │  触发限流时丢弃通知，并在窗口里换成一条 sticky 告示
         ▼
-  ToastManager：最多 3 条、按屏幕分组堆叠、关闭补位
+  ToastManager：只有一个窗口，新通知立刻顶掉旧通知
         │
         ▼
   ToastWindow：QWebEngine + QWebChannel + Vue 卡片，上报尺寸后窗口按内容收缩
@@ -116,6 +116,7 @@ WinRT UserNotificationListener
 
 - 读取和发送是两条独立链路：读取只走 PyWinRT，发送（启动自检、测试脚本）用 win11toast。
 - 关闭横幅只隐藏自己的窗口，不调用 WinRT 删除接口；“隐藏横幅”和“删除系统通知”保持为两个独立动作。
+- 窗口实例只创建一次并一直复用，关闭后下次通知继续用它；整个应用共用一个 off-the-record WebEngine profile，退出时先销毁窗口再释放 profile。
 - 免打扰和临时静默只拦“弹横幅”这一步：轮询和去重照常进行，所以期间到达的通知不会补弹。
 - 日志里只记录应用标识、数量和自检码，不记录通知正文。
 
@@ -140,7 +141,7 @@ Pyisland_toast/
 │  ├─ paths.py           # 源码运行与打包的路径兼容
 │  ├─ bridge/            # QWebChannel 桥接（含 user_action）
 │  ├─ notifications/     # 模型、去重、通知源（WinRT / 假源）、轮询线程
-│  └─ windows/           # 顶部窗口、堆叠管理、屏幕选择、Win32 细节
+│  └─ windows/           # 顶部窗口、单窗口管理、共享 WebEngine profile、屏幕选择、Win32 细节
 ├─ frontend/             # Vue 3 + Vite 卡片前端（dist 不入库）
 │  └─ public/img/        # PyislandLogo.png / PyislandLogo.ico
 └─ tests/                # 标准库 unittest
@@ -150,6 +151,7 @@ Pyisland_toast/
 
 - **无包身份进程发出的通知读不到应用信息**：这类通知（包括本程序用 win11toast 发的）连 `app_info` 都会抛 `OSError(22, '尚未实现')`，只能显示“未知应用”和默认图标。启动自检通知已在内部重新标记为 `Pyisland Toast`，其他应用的通知不做改写；应用名和图标的正确显示仍需用微信等真实应用验证。
 - **关闭横幅不会删除系统通知**：通知中心的记录还在，需要在系统里手动清除。
+- **同一时间只显示最新一条**：没有队列和堆叠，同时到达多条时只有最后一条会留在屏幕上；告示在等用户选择期间，普通通知会被直接丢弃。
 - **免打扰和静默期间的通知不会补弹**：它们已经被记入去重基线，关掉开关后只展示之后新出现的通知。
 - **限流按应用名分组**：无包身份进程发出的通知应用名都是“未知应用”，多个这类来源会被算成同一个来源，可能误触发刷屏拦截；有包身份的真实应用按各自应用名分组。
 - **限流阈值和状态没有持久化**：5 条 / 10 秒、冷却 60 秒是代码里的常量；免打扰开关和临时静默只存在内存里，进程重启后失效，托盘里也暂时没有“解除静默”的入口。
