@@ -1,6 +1,6 @@
-"""系统托盘：暂停/继续监听、权限状态、打开通知设置、退出。
+"""系统托盘：暂停/继续监听、免打扰、权限状态、打开通知设置、退出。
 
-图标用代码绘制，不引入二进制资源文件。
+图标优先用 ``frontend/public/img`` 里的真实图标文件，找不到时才用代码绘制。
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ from .controller import (
     STATE_STARTING,
     STATE_STOPPED,
 )
+from .icons import icon_path
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +57,14 @@ def can_pause(state: str) -> bool:
 
 
 def build_icon(size: int = 64) -> QIcon:
-    """用代码画一个托盘图标：渐变圆角方块 + 白色“通知岛”胶囊。"""
+    """返回托盘图标：优先用真实图标文件，找不到时用代码画一个占位图标。"""
+    path = icon_path()
+    if path is not None:
+        icon = QIcon(str(path))
+        if not icon.isNull():
+            return icon
+        logger.warning("图标文件无法加载，改用代码绘制：%s", path)
+
     pixmap = QPixmap(size, size)
     pixmap.fill(QColor(0, 0, 0, 0))
 
@@ -103,11 +111,15 @@ class TrayController(QObject):
     checkAccessRequested = Signal()
     openSettingsRequested = Signal()
     quitRequested = Signal()
+    #: 用户在托盘里勾选/取消“免打扰”，参数为是否开启。
+    doNotDisturbToggled = Signal(bool)
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
 
         self._state = STATE_STOPPED
+        self._detail = ""
+        self._dnd = False
         self._tray = QSystemTrayIcon(build_icon(), self)
         self._tray.setToolTip("Pyisland Toast")
 
@@ -121,6 +133,14 @@ class TrayController(QObject):
         self._toggle_action = QAction("继续监听", self._menu)
         self._toggle_action.triggered.connect(lambda: self._on_toggle())
         self._menu.addAction(self._toggle_action)
+
+        self._dnd_action = QAction("免打扰", self._menu)
+        self._dnd_action.setCheckable(True)
+        self._dnd_action.setToolTip("开启后新通知不再弹出横幅，监听照常进行")
+        self._dnd_action.triggered.connect(
+            lambda checked: self.doNotDisturbToggled.emit(bool(checked))
+        )
+        self._menu.addAction(self._dnd_action)
 
         self._check_action = QAction("检查通知权限", self._menu)
         self._check_action.triggered.connect(
@@ -155,15 +175,30 @@ class TrayController(QObject):
     def toggle_action_text(self) -> str:
         return self._toggle_action.text()
 
+    @property
+    def do_not_disturb(self) -> bool:
+        return self._dnd
+
+    @property
+    def do_not_disturb_action_text(self) -> str:
+        return self._dnd_action.text()
+
     # ---- 界面更新 ----
 
     def set_state(self, state: str, detail: str = "") -> None:
         """更新状态文本和“暂停/继续”按钮文案。"""
         self._state = state
+        self._detail = detail
         text = status_text(state, detail)
         self._status_action.setText(text)
-        self._tray.setToolTip(f"Pyisland Toast\n{text}")
         self._toggle_action.setText("暂停监听" if can_pause(state) else "继续监听")
+        self._refresh_tooltip()
+
+    def set_do_not_disturb(self, enabled: bool) -> None:
+        """同步“免打扰”勾选状态；只改界面，不发 ``doNotDisturbToggled``。"""
+        self._dnd = bool(enabled)
+        self._dnd_action.setChecked(self._dnd)
+        self._refresh_tooltip()
 
     def show(self) -> None:
         if not QSystemTrayIcon.isSystemTrayAvailable():
@@ -186,6 +221,12 @@ class TrayController(QObject):
         )
 
     # ---- 内部 ----
+
+    def _refresh_tooltip(self) -> None:
+        lines = ["Pyisland Toast", status_text(self._state, self._detail)]
+        if self._dnd:
+            lines.append("免打扰已开启")
+        self._tray.setToolTip("\n".join(lines))
 
     def _on_toggle(self) -> None:
         if can_pause(self._state):

@@ -4,9 +4,9 @@
 >
 > 目标形态：Windows 专用、类似手机顶部通知横幅；窗口宽度随通知内容自适应，支持不同 DPI、分辨率和多显示器。
 
-更新日期：2026-12-29
+更新日期：2026-12-31
 
-> 当前进度：M0 顶部窗口骨架、M1 Vue 自适应卡片、M2 通知服务/队列/多窗口堆叠和 M3-1 最小托盘/监听控制器/启动自检已完成；M0/M1 首个重构提交为 `87c03c1`，M3-1 为 `0b51f08` 与 `7d90617`；开发过程见 [`development-log.md`](./development-log.md)。
+> 当前进度：M0 顶部窗口骨架、M1 Vue 自适应卡片、M2 通知服务/队列/多窗口堆叠、M3-1 最小托盘/监听控制器/启动自检和 M3-2 托盘免打扰/同来源刷屏拦截/真实图标均已完成；M0/M1 首个重构提交为 `87c03c1`，M3-1 为 `0b51f08` 与 `7d90617`；开发过程见 [`development-log.md`](./development-log.md)。
 
 ---
 
@@ -203,6 +203,16 @@ pyisland_toast/
 ├─ tray.py           # TrayController：托盘图标、菜单与状态文案
 └─ startup_check.py  # StartupSelfCheck：启动自检通知的发送与读回确认
 ```
+
+M3-2 已落地的模块：
+
+```text
+pyisland_toast/
+├─ notify_policy.py   # NotifyPolicy：免打扰、按来源限流、临时静默
+└─ icons.py           # 图标文件查找与 Data URL（frontend/dist/img → frontend/public/img）
+```
+
+图标资源由用户提供，放在 `frontend/public/img/`（`PyislandLogo.png` / `PyislandLogo.ico`），构建后进入 `frontend/dist/img/`；托盘图标、启动自检通知图标和卡片默认图标都优先用它，找不到文件时才退回代码绘制，不再手绘占位。
 
 M3 后续按需要新增，而不是一次性创建空模块：
 
@@ -622,9 +632,26 @@ uv run python -m pyisland_toast --debug-bounds
 - 打开 Windows 通知设置（`ms-settings:notifications`）。
 - 退出应用并清理 asyncio 任务、WebEngine 进程和托盘图标。
 - 菜单第一项实时显示状态文案：`正在监听通知` / `已暂停监听` / `未获得通知读取权限（<状态>）` / `监听出错：<详情>` / `已停止`。
-- 托盘图标用代码绘制，不依赖外部资源文件；`--no-tray` 可关闭托盘，检查模式（`--check`）默认不显示托盘。
+- 托盘图标优先使用 `frontend/public/img/PyislandLogo.*`（查找逻辑在 `icons.py`），找不到文件时才退回代码绘制；`--no-tray` 可关闭托盘，检查模式（`--check`）默认不显示托盘。
 
-仍然留给 M3-2 的设置项，先保存在本地 JSON：
+### 10.1 免打扰与同来源刷屏拦截（M3-2 已落地）
+
+口径由用户拍板：**托盘手动开关 + 同来源刷屏自动打断**，不做全屏自动静默（全屏静默仍留在 M5）。
+
+- 托盘新增可勾选的“免打扰”项（`TrayController.doNotDisturbToggled` / `set_do_not_disturb`）。开启后 `NotifyPolicy` 对所有新通知返回 `quiet`：轮询和去重照常进行，只是不弹横幅；托盘提示会显示“免打扰已开启”。
+- 免打扰和静默期间到达的通知**不会补弹**：它们已经进入去重基线，关掉开关后只展示之后新出现的通知。
+- 限流：`notify_policy.py` 按来源分组（`source_key()` 优先应用名，因为无包身份通知的 `app_id` 每条都不同），默认 **10 秒内 5 条** 触发；已有通知的内容更新（`count=False`）不计入，避免进度类通知的频繁更新被误判成刷屏。
+- 触发后：丢弃该条通知、移除队列里同来源的排队项、清掉已显示的同来源横幅，并弹出一条 sticky 告示——
+  - 标题：`检测到<来源>弹窗次数过多`
+  - 正文：`是否要设为短时间不弹出？`
+  - 按钮：`5分钟` / `半小时` / `一小时`（动作 id 为 `mute:5` / `mute:30` / `mute:60`）
+- 告示被直接关掉而没有选时长时，该来源进入 **60 秒冷却**（latch），冷却内不再重复弹告示，到期后恢复正常展示。
+- 按钮点击链路：Vue `handleAction` → `ToastBridge.user_action(id, action_id)` → `ToastWindow.actionTriggered` → `ToastManager._on_action` → `NotifyPolicy.mute_source(key, minutes)`；非 `mute:` 动作只转发 `actionTriggered` 信号，不改策略。
+- 阈值、窗口和冷却目前是常量（`DEFAULT_BURST_THRESHOLD` / `DEFAULT_BURST_WINDOW_S` / `DEFAULT_BURST_COOLDOWN_S`），还没有接到配置文件。
+
+### 10.2 仍然留给后续的配置项
+
+屏幕来源、最大数量、隐私模式和忽略应用等设置项，先保存在本地 JSON：
 
 ```json
 {
@@ -815,10 +842,20 @@ M3-1 已完成（最小托盘与监听控制器）：
 - 新增 `tests/test_controller.py`（17 项）与 `tests/test_startup_check.py`（20 项）：控制器状态流转、权限拒绝、幂等启动、快照转换与回退、托盘文案与菜单信号、自检发送/读回/超时/失败降级；全套 106 项通过。
 - 真机验证：`--source winrt` 启动后依次输出 `已发送启动通知 app_id=Python`、`通过：已读回启动通知 pyisland.toast.startup|<通知 ID>|<创建时间>`，并在屏幕顶部弹出该横幅后自动消失。
 
+M3-2 已完成（免打扰、同来源刷屏拦截与真实图标）：
+
+- `notify_policy.py`：`NotifyPolicy` 统一决定一条通知要不要弹横幅，返回 `show` / `quiet` / `muted` / `burst`；含免打扰开关、按来源限流（默认 5 条/10 秒）、打断后 60 秒冷却、`mute_source` / `unmute_source` / `reset`，以及 `doNotDisturbChanged` / `burstDetected` / `muteChanged` 信号和 `MUTE_CHOICES`。
+- `icons.py`：`icon_path()` 依次在 `frontend/dist/img`、`frontend/public/img`、`img` 下找 `PyislandLogo.png` / `PyislandLogo.ico`，`icon_data_url()` 转成 Data URL；托盘、启动自检和卡片默认图标都优先用它。
+- `windows/toast_manager.py`：新增 `policy` 参数、`actionTriggered(key, action_id)` 信号和 `show_prompt()`（sticky 告示）；新增通知走 `count=True`，内容更新走 `count=False`；被拦下的通知丢弃并清掉队列里同来源的排队项；告示按钮点击会调用 `policy.mute_source()`。
+- `tray.py` / `app.py` / 桥接 / 前端：托盘加可勾选“免打扰”并同步 tooltip；`app.py` 创建策略并与托盘双向接线，打印 `[policy]` / `[action]` 事件；`ToastBridge` 新增 `userActionRequested` 与 `user_action` slot；`App.vue` 解析并渲染 payload 里的 `actions`，点击后回调桥接再走关闭流程。
+- `notifications/models.py`：`NotificationItem` 新增 `actions` 字段，`to_payload()` 优先使用自定义按钮，为空时仍回退到默认“关闭”。
+- 测试：新增 `tests/test_notify_policy.py`、`tests/test_icons.py`，`tests/test_toast_manager.py` 增加策略集成测试，`tests/test_controller.py` 增加托盘免打扰测试；全套 150 项通过。
+- 真机验证：`--source winrt --check` 期间用 `scripts/send_test_toast.py --count 8 --delay 0.3` 连发 8 条，日志依次出现 `shown` ×3、`queued`、`[policy] 检测到 未知应用 弹窗次数过多（5 条），已打断并弹出告示`、`shown=prompt:未知应用`；点击“一小时”后输出 `[action] prompt:未知应用 -> mute:60` 与 `[policy] 未知应用 已设为短时间不弹出`，告示随即关闭。
+
 M3 剩余范围：
 
-- 配置屏幕来源、最大数量、免打扰和隐私模式。
-- 支持“仅隐藏”和“删除系统通知”两种关闭行为。
+- 本地 JSON 配置：屏幕来源、最大数量、隐私模式、忽略应用。
+- 支持“仅隐藏”和“删除系统通知”两种关闭行为（动作接口 `user_action` 已在 M3-2 就位）。
 - 可选：打开来源应用、复制验证码等自定义动作。
 - 日志中不记录通知正文。
 
@@ -889,10 +926,11 @@ M3 建议顺序：
 
 1. 最小托盘：暂停/恢复监听、权限状态、打开通知设置、退出并清理轮询线程与 WebEngine 进程。（已完成，见 `controller.py` / `tray.py`）
 2. 启动自检：win11toast 发一条“Pytoast正在运行”，并确认自己的通知源能读回它。（已完成，见 `startup_check.py`）
-2. 本地 JSON 配置：屏幕来源、最大数量、免打扰、隐私模式、忽略应用。
-3. 明确“仅隐藏”和“删除系统通知”两个动作，并补 `user_action(notification_id, action_id)` 桥接接口。
-4. 前端拆分 `NotificationCard.vue`、`useCardSize.js`、`theme.css`，并显示时间戳。
-5. 覆盖 12.3 的真机矩阵。
+3. 托盘免打扰 + 同来源刷屏拦截与告示 + `user_action` 动作接口。（已完成，见 `notify_policy.py` / `icons.py`）
+4. 本地 JSON 配置：屏幕来源、最大数量、隐私模式、忽略应用。
+5. 明确“仅隐藏”和“删除系统通知”两个关闭语义（`user_action` 桥接接口已就位）。
+6. 前端拆分 `NotificationCard.vue`、`useCardSize.js`、`theme.css`，并显示时间戳。
+7. 覆盖 12.3 的真机矩阵。
 
 ---
 

@@ -65,6 +65,8 @@ class NotificationItem:
     duration_ms: int = DEFAULT_DURATION_MS
     sticky: bool = False
     key: str = ""
+    #: 卡片上的额外按钮，``(动作 id, 按钮文案)``；为空时前端只显示关闭按钮。
+    actions: tuple[tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
         if not self.key:
@@ -98,6 +100,10 @@ class NotificationItem:
 
         只包含普通 JSON 类型，不把 WinRT 对象泄漏给 QWebChannel。
         """
+        actions = [
+            {"id": action_id, "label": label} for action_id, label in self.actions
+        ] or [{"id": CLOSE_ACTION_ID, "label": CLOSE_ACTION_LABEL}]
+
         return {
             "id": self.key,
             "appName": self.app.name or UNKNOWN_APP_NAME,
@@ -107,5 +113,5 @@ class NotificationItem:
             "timestamp": self.timestamp,
             "duration": self.duration_ms,
             "sticky": self.sticky,
-            "actions": [{"id": CLOSE_ACTION_ID, "label": CLOSE_ACTION_LABEL}],
+            "actions": actions,
         }

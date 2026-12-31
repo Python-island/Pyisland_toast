@@ -2,9 +2,14 @@
 import { nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { connectBridge } from './bridge.js'
 
+// 没有应用图标时用 Pyisland 自己的图标（public/img 会被原样拷进 dist）。
+const DEFAULT_ICON = 'img/PyislandLogo.png'
+const CLOSE_ACTION_ID = 'close'
+
 const stageRef = ref(null)
 const item = ref(null)
 const visible = ref(false)
+const iconFailed = ref(false)
 
 let bridge = null
 let resizeObserver = null
@@ -58,6 +63,21 @@ function handleUserClose() {
   finishClose()
 }
 
+function handleAction(action) {
+  if (!visible.value || !item.value) return
+
+  bridge?.user_action?.(item.value.id || '', action.id)
+  handleUserClose()
+}
+
+function normalizeActions(raw) {
+  if (!Array.isArray(raw)) return []
+
+  return raw
+    .filter((action) => action && action.id && action.id !== CLOSE_ACTION_ID)
+    .map((action) => ({ id: String(action.id), label: String(action.label || action.id) }))
+}
+
 async function handlePresent(payload) {
   let data = payload
   if (typeof payload === 'string') {
@@ -69,11 +89,14 @@ async function handlePresent(payload) {
   }
 
   item.value = {
+    id: data.id || '',
     appName: data.appName || data.app_name || 'Pyisland Toast',
     title: data.title || '通知',
     body: data.body || '',
-    icon: data.icon || '',
+    icon: data.icon || DEFAULT_ICON,
+    actions: normalizeActions(data.actions),
   }
+  iconFailed.value = false
   visible.value = true
 
   await nextTick()
@@ -100,6 +123,11 @@ onMounted(async () => {
       appName: '浏览器预览',
       title: 'Pyisland Toast',
       body: '这是一条紧凑长条通知，超出宽度的正文会以省略号截断。',
+      actions: [
+        { id: 'mute:5', label: '5分钟' },
+        { id: 'mute:30', label: '半小时' },
+        { id: 'mute:60', label: '一小时' },
+      ],
     })
   }
 
@@ -123,18 +151,33 @@ onBeforeUnmount(() => {
         aria-live="polite"
         :title="`${item.appName}\n${item.title}${item.body ? `\n${item.body}` : ''}`"
       >
-        <div class="card__icon" aria-hidden="true">
-          <img v-if="item.icon" :src="item.icon" alt="" />
-          <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-               stroke-linecap="round" stroke-linejoin="round">
-            <path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" />
-            <path d="M10.3 21a1.94 1.94 0 0 0 3.4 0" />
-          </svg>
+        <div
+          class="card__icon"
+          :class="{ 'card__icon--fallback': !item.icon || iconFailed }"
+          aria-hidden="true"
+        >
+          <img
+            v-if="item.icon && !iconFailed"
+            :src="item.icon"
+            alt=""
+            @error="iconFailed = true"
+          />
         </div>
 
         <div class="card__content">
           <div class="card__title">{{ item.title }}</div>
           <div v-if="item.body" class="card__body">{{ item.body }}</div>
+          <div v-if="item.actions.length" class="card__actions">
+            <button
+              v-for="action in item.actions"
+              :key="action.id"
+              class="card__action"
+              type="button"
+              @click="handleAction(action)"
+            >
+              {{ action.label }}
+            </button>
+          </div>
         </div>
 
         <button class="card__close" type="button" aria-label="关闭通知" @click="handleUserClose">
@@ -164,6 +207,11 @@ onBeforeUnmount(() => {
   --close-color: #687083;
   --close-hover-bg: rgba(15, 23, 42, 0.07);
   --close-hover-color: #111318;
+  --action-color: #2f6fed;
+  --action-bg: rgba(47, 111, 237, 0.08);
+  --action-border: rgba(47, 111, 237, 0.22);
+  --action-hover-color: #1d4fd0;
+  --action-hover-bg: rgba(47, 111, 237, 0.16);
   --card-shadow:
     0 4px 14px rgba(15, 23, 42, 0.13),
     0 1px 2px rgba(15, 23, 42, 0.08);
@@ -178,6 +226,11 @@ onBeforeUnmount(() => {
     --close-color: rgba(255, 255, 255, 0.52);
     --close-hover-bg: rgba(255, 255, 255, 0.1);
     --close-hover-color: #ffffff;
+    --action-color: #9cc2ff;
+    --action-bg: rgba(110, 168, 254, 0.14);
+    --action-border: rgba(110, 168, 254, 0.28);
+    --action-hover-color: #cfe1ff;
+    --action-hover-bg: rgba(110, 168, 254, 0.24);
     --card-shadow:
       0 5px 16px rgba(0, 0, 0, 0.3),
       0 1px 2px rgba(0, 0, 0, 0.22);
@@ -206,20 +259,19 @@ onBeforeUnmount(() => {
   width: 34px;
   height: 34px;
   place-items: center;
+  overflow: hidden;
   color: #ffffff;
-  background: linear-gradient(135deg, #6ea8fe, #7c5cff);
   border-radius: 10px;
 }
 
-.card__icon img {
-  width: 22px;
-  height: 22px;
-  object-fit: contain;
+.card__icon--fallback {
+  background: linear-gradient(135deg, #6ea8fe, #7c5cff);
 }
 
-.card__icon svg {
-  width: 19px;
-  height: 19px;
+.card__icon img {
+  width: 34px;
+  height: 34px;
+  object-fit: contain;
 }
 
 .card__content {
@@ -253,6 +305,33 @@ onBeforeUnmount(() => {
   font-size: 12.5px;
   font-weight: 400;
   line-height: 18px;
+}
+
+.card__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 7px;
+}
+
+.card__action {
+  padding: 3px 11px;
+  color: var(--action-color);
+  font-size: 12px;
+  font-weight: 550;
+  line-height: 18px;
+  background: var(--action-bg);
+  border: 1px solid var(--action-border);
+  border-radius: 999px;
+  cursor: pointer;
+  transition:
+    color 140ms ease,
+    background-color 140ms ease;
+}
+
+.card__action:hover {
+  color: var(--action-hover-color);
+  background: var(--action-hover-bg);
 }
 
 .card__close {

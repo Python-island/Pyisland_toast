@@ -209,3 +209,64 @@
 3. 前端拆分 `NotificationCard.vue`、`useCardSize.js`、`theme.css`，并显示时间戳。
 4. 覆盖技术方案 12.3 的真机矩阵。
 
+## 2026-12-31：M3-2 托盘免打扰、同来源刷屏拦截与真实图标
+
+### 口径确认
+
+之前“免打扰是全屏自动静默还是手动开关”一直没定，这次由用户拍板：
+
+- 免打扰 = 托盘里的手动开关，不做全屏自动静默（全屏静默仍留在 M5）。
+- 刷屏 = 同一来源短时间内弹窗过多时直接打断，并弹一条告示问是否设为短时间不弹出，按钮为“5分钟 / 半小时 / 一小时”。
+- 图标直接用用户放在 `frontend/public/img/` 的 `PyislandLogo.png` / `PyislandLogo.ico`，不再用代码手绘占位。
+
+### 本次完成
+
+- 新增 `pyisland_toast/notify_policy.py`（`NotifyPolicy`）：
+  - `decide(item, count=True)` 返回 `show` / `quiet` / `muted` / `burst`；免打扰开启时直接 `quiet` 且不计数。
+  - 按 `source_key(item)` 分组限流，默认 10 秒内 5 条触发；打断后 latch 冷却 60 秒，冷却内不再重复发 `burstDetected`。
+  - `count=False`（已有通知的内容更新）不计入限流，避免进度类通知被误判。
+  - `mute_source(key, minutes)` / `unmute_source` / `reset` / `is_muted` / `muted_remaining`；`MUTE_CHOICES = ((5,"5分钟"),(30,"半小时"),(60,"一小时"))`。
+- 新增 `pyisland_toast/icons.py`：`icon_path()` 依次在 `frontend/dist/img`、`frontend/public/img`、`img` 下找图标，`icon_data_url()` 转 Data URL；托盘 `build_icon()`、启动自检和前端默认图标都优先用真实文件，失败才退回代码绘制。
+- 重写 `pyisland_toast/windows/toast_manager.py`：
+  - 新增 `policy` 参数、`actionTriggered(key, action_id)` 信号和 `show_prompt(key, name, count)`（sticky 告示，key 为 `prompt:<来源>`）。
+  - 告示文案：标题 `检测到<来源>弹窗次数过多`，正文 `是否要设为短时间不弹出？`，按钮动作 id 为 `mute:5` / `mute:30` / `mute:60`。
+  - 新增通知走 `count=True`，更新走 `count=False`；被拦下的通知丢弃，并清掉队列里同来源的排队项。
+  - 告示按钮点击会调用 `policy.mute_source()`，非 `mute:` 动作只转发信号。
+- `bridge/toast_bridge.py` 新增 `userActionRequested(str, str)` 与 `@Slot(str, str) user_action`；`windows/toast_window.py` 新增 `actionTriggered` 并直连桥接。
+- `tray.py` 新增可勾选的“免打扰”动作、`doNotDisturbToggled(bool)`、`set_do_not_disturb()`（只同步勾选、不发信号），tooltip 开启时显示“免打扰已开启”。
+- `app.py` 创建 `NotifyPolicy` 传给 `ToastManager`，托盘与策略双向接线，并打印 `[policy] …` / `[action] …` 事件。
+- `notifications/models.py` 的 `NotificationItem` 新增 `actions: tuple[tuple[str, str], ...]`，`to_payload()` 优先用它，为空时仍回退到默认“关闭”。
+- `frontend/src/App.vue`：默认图标改成 `img/PyislandLogo.png`（加载失败只留渐变底块）；解析并渲染 payload 里的 `actions`（过滤掉 id 为 `close` 的默认项），点击后调用 `bridge.user_action(id, action.id)` 再走关闭流程；补了按钮样式和深浅色变量。
+- 测试：新增 `tests/test_notify_policy.py`、`tests/test_icons.py`；`tests/test_toast_manager.py` 增加 `PolicyIntegrationTests`（免打扰、限流告示、只弹一次、更新不触发、其他来源不受影响、三个按钮、静默到期、排队项清理、未知动作不静默、普通卡片只转发信号）；`tests/test_controller.py` 增加托盘免打扰 3 项。
+
+### 已验证
+
+- `python -m compileall pyisland_toast tests scripts` 通过。
+- `python -m unittest discover -s tests`：150 项全部通过（本轮之前 106 项 + 新增 44 项）。
+- `npm run build` 成功，`frontend/dist/img/` 下已有 `PyislandLogo.png` 与 `PyislandLogo.ico`。
+- 真机（`--source winrt --check --check-seconds 26 --interval 1 --no-startup-toast`，期间 `scripts/send_test_toast.py --count 8 --delay 0.3`）输出依次为：
+  `shown` ×3 → `queued=unknown:73295` → `queued=prompt:未知应用` → `[policy] 检测到 未知应用 弹窗次数过多（5 条），已打断并弹出告示` → 清掉 3 条同来源横幅 → `shown=prompt:未知应用`；随后点击“一小时”得到 `[action] prompt:未知应用 -> mute:60` 与 `[policy] 未知应用 已设为短时间不弹出`，告示随即关闭。
+- 测试通知已用 `scripts/send_test_toast.py --clear --app-id Python` 清理。
+- 技术方案文档在提交前恢复为已提交版本，只叠加本轮 M3-2 内容（此前工作区里有一份未提交的重排版，会破坏行内代码和代码块标注，已弃用且未入库）。
+
+### 真实运行中观察到的行为
+
+- 告示会先进入等待队列（`queued=prompt:…`），等被拦下的横幅让出位置后才显示，所以触发瞬间顶部可能还是旧横幅，告示随后补位。
+- 分组按应用名，而无包身份进程发出的通知应用名都是“未知应用”，因此**多个无包身份应用的通知会被算成同一来源**，可能误触发限流。有包身份的真实应用（微信等）按各自应用名分组，不受影响。
+- 免打扰和静默期间到达的通知不补弹：它们已进入去重基线，关掉开关后只展示之后新出现的通知（已写进测试固定该行为）。
+
+### 当前实现边界
+
+- 阈值（5 条）、窗口（10 秒）和冷却（60 秒）是 `notify_policy.py` 里的常量，还没有接到配置文件。
+- 免打扰开关和临时静默都只在内存里，进程重启后失效；托盘里暂时没有“解除某个来源静默”的入口。
+- 告示被直接关掉时不做任何选择，该来源 60 秒内不再弹告示，到期后恢复展示。
+- 限流只统计新增通知，同 key 的内容更新不计数。
+- 告示按钮在窄卡片下的换行排版只做了链路验证，没有做真机视觉确认。
+
+### 下一步
+
+1. 本地 JSON 配置：屏幕来源、最大数量、隐私模式、忽略应用；顺便把限流阈值和免打扰状态持久化。
+2. 明确“仅隐藏”和“删除系统通知”两个关闭语义（`user_action` 桥接接口已就位）。
+3. 前端拆分 `NotificationCard.vue`、`useCardSize.js`、`theme.css`，并显示时间戳。
+4. 覆盖技术方案 12.3 的真机矩阵，同时确认告示卡片的按钮排版。
+

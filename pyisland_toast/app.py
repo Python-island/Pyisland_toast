@@ -26,6 +26,7 @@ from .controller import LiveController
 from .notifications.fake_source import FakeNotificationSource
 from .notifications.models import AppInfo, NotificationItem
 from .notifications.winrt_source import WinRTNotificationSource
+from .notify_policy import NotifyPolicy
 from .startup_check import StartupSelfCheck
 from .tray import TrayController
 from .windows.toast_manager import ToastManager
@@ -234,10 +235,29 @@ def run_live(app: QApplication, args: argparse.Namespace) -> int:
             debug_bounds=args.debug_bounds,
         )
 
+    policy = NotifyPolicy(parent=app)
     manager = ToastManager(
         create_window,
         max_visible=args.max_visible,
         screen_mode=args.screen,
+        policy=policy,
+    )
+
+    policy.doNotDisturbChanged.connect(
+        lambda enabled: print(f"[policy] 免打扰已{'开启' if enabled else '关闭'}")
+    )
+    policy.burstDetected.connect(
+        lambda key, name, count: print(
+            f"[policy] 检测到 {name} 弹窗次数过多（{count} 条），已打断并弹出告示"
+        )
+    )
+    policy.muteChanged.connect(
+        lambda key, muted: print(
+            f"[policy] {key} " + ("已设为短时间不弹出" if muted else "已恢复弹出")
+        )
+    )
+    manager.actionTriggered.connect(
+        lambda key, action_id: print(f"[action] {key} -> {action_id}")
     )
 
     if args.source == "fake":
@@ -290,6 +310,8 @@ def run_live(app: QApplication, args: argparse.Namespace) -> int:
         tray.checkAccessRequested.connect(controller.check_access_async)
         tray.openSettingsRequested.connect(open_notification_settings)
         tray.quitRequested.connect(app.quit)
+        tray.doNotDisturbToggled.connect(policy.set_do_not_disturb)
+        policy.doNotDisturbChanged.connect(tray.set_do_not_disturb)
         if selfcheck is not None:
             selfcheck.passed.connect(
                 lambda _key: tray.show_message("启动自检", "已成功读回启动通知")

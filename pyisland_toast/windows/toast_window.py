@@ -46,6 +46,8 @@ class ToastWindow(QWidget):
     closed = Signal()
     #: 内容尺寸被应用后的通知，参数为新的窗口宽高。
     contentResized = Signal(int, int)
+    #: 卡片上的按钮被点击，参数为 (通知 id, 动作 id)。
+    actionTriggered = Signal(str, str)
 
     def __init__(
         self,
@@ -92,6 +94,7 @@ class ToastWindow(QWidget):
         self.bridge.sizeChanged.connect(self._on_size_changed)
         self.bridge.userCloseRequested.connect(self._on_user_close)
         self.bridge.closeFinishedRequested.connect(self._on_close_finished)
+        self.bridge.userActionRequested.connect(self.actionTriggered)
 
         self._dismiss_timer = QTimer(self)
         self._dismiss_timer.setSingleShot(True)

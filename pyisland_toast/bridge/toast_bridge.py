@@ -19,6 +19,8 @@ class ToastBridge(QObject):
     sizeChanged = Signal(float, float)
     userCloseRequested = Signal()
     closeFinishedRequested = Signal()
+    #: 卡片上的按钮被点击，参数为 (通知 id, 动作 id)。
+    userActionRequested = Signal(str, str)
 
     @Slot()
     def frontend_ready(self) -> None:
@@ -35,3 +37,7 @@ class ToastBridge(QObject):
     @Slot()
     def close_finished(self) -> None:
         self.closeFinishedRequested.emit()
+
+    @Slot(str, str)
+    def user_action(self, notification_id: str, action_id: str) -> None:
+        self.userActionRequested.emit(notification_id, action_id)

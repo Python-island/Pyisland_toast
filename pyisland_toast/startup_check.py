@@ -23,6 +23,7 @@ from dataclasses import replace
 
 from PySide6.QtCore import QObject, QTimer, Signal
 
+from .icons import icon_data_url
 from .notifications.models import AppInfo, NotificationItem
 
 logger = logging.getLogger(__name__)
@@ -81,12 +82,16 @@ def is_startup_item(item: NotificationItem, token: str = "") -> bool:
 
 
 def app_icon_data_url() -> str | None:
-    """把托盘图标渲染成 PNG Data URL；没有图形环境时返回 ``None``。"""
+    """返回应用图标的 Data URL；优先用真实图标文件，找不到时渲染托盘图标。"""
     global _icon_cache, _icon_resolved
     if _icon_resolved:
         return _icon_cache
 
     _icon_resolved = True
+    _icon_cache = icon_data_url()
+    if _icon_cache is not None:
+        return _icon_cache
+
     try:
         from PySide6.QtCore import QBuffer, QIODevice
 

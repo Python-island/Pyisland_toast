@@ -293,6 +293,28 @@ class TrayControllerTests(unittest.TestCase):
 
         self.assertEqual(events, ["check", "settings", "quit"])
 
+    def test_do_not_disturb_toggle_emits(self) -> None:
+        events: list[bool] = []
+        self.tray.doNotDisturbToggled.connect(events.append)
+
+        self.tray._dnd_action.trigger()
+        self.tray._dnd_action.trigger()
+
+        self.assertEqual(events, [True, False])
+
+    def test_set_do_not_disturb_syncs_without_signal(self) -> None:
+        events: list[bool] = []
+        self.tray.doNotDisturbToggled.connect(events.append)
+
+        self.tray.set_do_not_disturb(True)
+
+        self.assertTrue(self.tray.do_not_disturb)
+        self.assertTrue(self.tray._dnd_action.isChecked())
+        self.assertEqual(events, [])
+
+    def test_do_not_disturb_action_text(self) -> None:
+        self.assertEqual(self.tray.do_not_disturb_action_text, "免打扰")
+
 
 if __name__ == "__main__":
     unittest.main()
