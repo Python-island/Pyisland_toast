@@ -483,3 +483,42 @@ M3-5 前端拆分与时间戳：
 2. 可选动作：打开来源应用、复制验证码。
 3. 覆盖技术方案 12.3 的真机矩阵。
 
+## 2027-01-01：M3-6 设置窗口（Vue 页面、基础开关、关闭时写盘）
+
+### 口径确认
+
+- 用户拍板：设置界面形态用 Vue 页面（QWebEngine + 复用 `theme.css`）；第一版范围只含基础开关（总开关 `enabled`、免打扰 `doNotDisturb`、隐私模式 `privacyMode`、屏幕来源 `displayScreen`）；改动立即生效，关闭设置窗口时一次性写盘。
+- 真机矩阵（技术方案 12.3）本轮明确不做；托盘里的“解除静默”入口和忽略应用选择界面仍然留后续。
+
+### 本次完成
+
+- `bridge/settings_bridge.py`：`SettingsBridge`（对象名 `settingsBridge`），slot `frontend_ready` / `set_enabled` / `set_do_not_disturb` / `set_privacy_mode` / `set_display_screen` / `request_close`；信号 `configLoaded(str)` 回传当前配置 JSON，字段名和 `config.json` 一致。
+- `settings_controller.py`：`SettingsController.apply()` 立即作用到策略和窗口管理器（`policy.set_enabled()` / `policy.set_do_not_disturb()` / `manager.set_privacy_mode()` / `manager.set_screen_mode()` + `screen_state`），并同步内存 `AppConfig`；应用期间 `deferring` 为真，`app.py` 的 `persist()` 会跳过写盘；`flush()` 在窗口关闭或退出时一次性写盘。非法屏幕来源和未知设置项直接忽略，既不改状态也不写盘。
+- `windows/settings_window.py`：`SettingsWindow` 普通带框窗口（标题“Pyisland Toast 设置”，默认 460×440），page 复用 `shared_profile()`；实例只建一次、关闭后隐藏、再次打开复用；`open()` 居中并重推配置；`shutdown()` 用 `destroy_object()` 在 `release_profile()` 之前销毁。
+- `tray.py`：新增“设置…”菜单项（`_preferences_action`）与 `settingsRequested` 信号，位置在“免打扰”之后。
+- `app.py`：`--settings` 启动后直接打开设置窗口；托盘 `settingsRequested` 接线；设置窗口关闭或 `aboutToQuit` 时补写配置；退出前销毁设置窗口。
+- 前端：新增 `settings/SettingsApp.vue`（三行开关 + 显示屏幕分段按钮 + “关闭”）与 `settings/SwitchControl.vue`；`main.js` 按 `?view=settings` 静态分支到设置页，加 `settings-view` 类并换标题；`theme.css` 补 `--page-bg` / `--row-bg` / `--divider` / `--switch-off` / `--switch-thumb`。
+- 文档同步：技术方案第 4 节结构、10.3 设置窗口、13 节 M3-6、15 节提交状态与顺序；README 功能、进度表、命令行参数、项目结构、测试数量、已知限制。
+
+### 已验证
+
+- `compileall` 通过；`unittest` **243 项通过**（新增 18 项：桥接 5 项、设置控制器 12 项、托盘“设置…”信号 1 项）；`npm run build` 成功。
+- 真实窗口 + 真实前端（窗口管理器用假对象，不读写用户真实配置）：页面 4 行、3 个开关；点三个开关和“主屏幕”后依次收到 `enabled=False`、`dnd=True`、`privacy=True`、`screen=primary`，策略与窗口管理器状态同步变化；开关自身 `aria-checked` 由 `true` 变 `false`，分段按钮高亮从“跟随鼠标”变“主屏幕”。
+- 写盘时机：窗口打开期间写盘 0 次（`dirty=True`）；点“关闭”后窗口隐藏、写盘 1 次、`dirty` 归零；再关一次不重复写。
+- 冒烟：`--source fake --check --check-seconds 8 --fake-count 2 --interval 1 --settings` 输出 `[settings] 前端已就绪`，通知照常 `shown` / `dismissed`，退出时 stderr 为空（没有 profile 释放警告）。
+
+### 当前实现边界
+
+- 隐私模式只影响之后展示的通知，已经显示的卡片不会改写。
+- 设置窗口打开期间用托盘切免打扰或点告示按钮，照常立即写盘（写的是包含设置改动的最新状态）；只有设置窗口里的改动会推迟到窗口关闭或退出。
+- 第一版没有“忽略应用”“限流参数”“解除静默”的界面，仍然靠手改 `config.json` 后托盘“重新加载配置”。
+- 设置窗口默认 460×440、可拖拽缩放（内容超出时页面滚动），没有做多屏 DPI 专门适配。
+- 前端设置页没有自动化测试，只做了上面的人工点击验证。
+
+### 下一步
+
+1. 托盘补入口：解除静默、忽略应用选择。
+2. 可选动作：打开来源应用、复制验证码。
+3. 覆盖技术方案 12.3 的真机矩阵。
+4. M4 打包分发：PyInstaller/Nuitka、sparse package、开机自启、自检通知换成自己的 AUMID。
+

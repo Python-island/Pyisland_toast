@@ -242,6 +242,19 @@ frontend/src/
 └─ styles/theme.css                 # 主题变量与进出场过渡
 ```
 
+M3-6 已落地的模块：
+
+```text
+pyisland_toast/
+├─ settings_controller.py         # SettingsController：立即生效 + 关闭窗口时写盘
+├─ bridge/settings_bridge.py      # 设置页桥接（对象名 settingsBridge）
+└─ windows/settings_window.py     # 设置窗口（QWebEngine + Vue）
+
+frontend/src/
+├─ settings/SettingsApp.vue       # 设置页：三行开关 + 显示屏幕 + 关闭
+└─ settings/SwitchControl.vue     # 扁平开关
+```
+
 M3 后续按需要新增，而不是一次性创建空模块：
 
 ```text
@@ -727,6 +740,18 @@ uv run python -m pyisland_toast --debug-bounds
 - 按应用过滤、合并和设置停留时长。
 - 托盘里的“解除静默”入口，以及忽略应用的选择界面（目前靠手改 JSON）。
 
+### 10.3 设置窗口（M3-6 已落地）
+
+口径（用户拍板）：形态用 Vue 页面（QWebEngine + 复用 `theme.css`），第一版只含基础开关，改动立即生效、关闭窗口时一次性写盘。
+
+- 入口：托盘菜单“设置…”（`tray.settingsRequested`）；调试可用 `--settings` 启动后直接打开。
+- 页面：同一个 `index.html` 用 `?view=settings` 切到设置页，`main.js` 静态引入两个根组件按 query 分支，避免 `file://` 下动态 import 的风险；设置页给 `html` / `body` 加 `settings-view` 类，覆盖通知页“内容宽度 + 透明底”的全局样式。
+- 桥接：`bridge/settings_bridge.py` 的 `SettingsBridge`（对象名 `settingsBridge`）：slot `frontend_ready` / `set_enabled(bool)` / `set_do_not_disturb(bool)` / `set_privacy_mode(bool)` / `set_display_screen(str)` / `request_close()`；信号 `configLoaded(str)` 回传当前配置 JSON，字段名和 `config.json` 一致。
+- 业务：`settings_controller.py` 的 `SettingsController.apply()` 立刻调用 `policy.set_enabled()` / `policy.set_do_not_disturb()` / `manager.set_privacy_mode()` / `manager.set_screen_mode()`（并同步 `screen_state`），同时把内存 `AppConfig` 改成新值；应用期间 `deferring` 为真，`app.py` 的 `persist()` 会跳过写盘，窗口关闭（`closed`）或退出（`aboutToQuit`）时由 `flush()` 一次性写回。非法屏幕来源和未知设置项直接忽略。
+- 窗口：`windows/settings_window.py` 的 `SettingsWindow` 是普通带框窗口（标题“Pyisland Toast 设置”，默认 460×440），page 用 `shared_profile()`；实例只创建一次，关闭后隐藏、再次打开复用；`open()` 居中并重新推送配置，`shutdown()` 用 `destroy_object()` 在 `release_profile()` 之前销毁。
+- 范围之外（保持后续）：托盘里的“解除静默”入口、忽略应用选择界面、限流参数编辑、可选动作（打开来源应用、复制验证码）。
+- 隐私：设置窗口只显示配置项，不显示任何通知内容；隐私模式仍只影响之后展示的通知。
+
 ---
 
 ## 11. 打包与稀疏包身份
@@ -955,9 +980,19 @@ M3-5 已完成（前端拆分与时间戳）：
 - 时间戳显示在标题行右侧（`HH:MM`），告示卡片不显示，隐私模式仍显示。
 - 验证：`npm run build` 成功；真实窗口实测卡片同时存在 `remove` / `close` 两个按钮，时间戳文本与通知创建时间一致。
 
+M3-6 已完成（设置窗口：基础开关、立即生效、关闭时写盘）：
+
+- `bridge/settings_bridge.py`：`SettingsBridge`（对象名 `settingsBridge`）转发前端改动，并用 `configLoaded` 回传当前配置 JSON。
+- `settings_controller.py`：`SettingsController.apply()` 立即作用到策略和窗口管理器并同步内存配置；`deferring` 期间跳过自动写盘，`flush()` 在窗口关闭或退出时一次性写盘；非法屏幕来源和未知设置项直接忽略。
+- `windows/settings_window.py`：普通带框 QWebEngine 窗口，复用 `shared_profile()`；实例只建一次、关闭后隐藏，`open()` 居中并重推配置，`shutdown()` 先销毁 page 再由 `main()` 释放 profile。
+- `tray.py` / `app.py`：托盘新增“设置…”菜单项与 `settingsRequested` 信号；`app.py` 接线托盘与 `--settings`，设置窗口关闭或退出时补写配置，退出前销毁设置窗口。
+- 前端：`settings/SettingsApp.vue`（三行开关 + 显示屏幕分段按钮 + “关闭”）与 `settings/SwitchControl.vue`；`main.js` 按 `?view=settings` 切根组件；`theme.css` 补设置页变量。
+- 测试：新增 `tests/test_settings_bridge.py`（5 项）与 `tests/test_settings_controller.py`（12 项），`tests/test_controller.py` 增加托盘“设置…”信号测试；全套 243 项通过。
+- 真机验证（真实窗口 + 真实前端，窗口管理器用假对象）：页面 4 行、3 个开关；点三个开关和“主屏幕”后依次收到 `enabled=False`、`dnd=True`、`privacy=True`、`screen=primary`，策略与窗口管理器状态同步变化，窗口打开期间写盘 0 次；点“关闭”后窗口隐藏、写盘 1 次、`dirty` 归零；`--source fake --check --settings` 冒烟输出 `[settings] 前端已就绪`，退出时 stderr 为空。
+
 M3 剩余范围（按用户要求延后）：
 
-- 托盘里的“解除静默”入口、忽略应用选择界面和总开关（目前靠手改 JSON 后重载）。
+- 托盘里的“解除静默”入口和忽略应用选择界面（目前靠手改 JSON 后重载）；总开关、免打扰、隐私模式和显示屏幕已可在设置窗口里改。
 - 可选：打开来源应用、复制验证码等自定义动作。
 - 配置重载只影响之后展示的通知，已显示的卡片不会按新隐私模式改写。
 - 12.3 真机矩阵本轮未覆盖，记为待办。
@@ -1018,7 +1053,7 @@ git branch backup/before-rewrite 9e61fcd
 
 M0/M1 在提交 `87c03c1` 中完成，文档更新在 `a70c8e8`，两者都已推送到 `origin/main`。
 
-M3-1 至 M3-3 已提交并推送（最新为 `878c019`）；M3-4 / M3-5 已实现并提交。
+M3-1 至 M3-3 已提交并推送（最新为 `878c019`）；M3-4 / M3-5 已实现并提交；M3-6 设置窗口已实现，尚未提交。
 
 M2 已按下面顺序完成，每一步都能单独验证：
 
@@ -1036,7 +1071,8 @@ M3 建议顺序：
 5. 本地 JSON 配置：屏幕来源、隐私模式、忽略应用、启用开关、免打扰和临时静默持久化。（已完成，见 `config.py`）
 6. 明确“仅隐藏”和“删除系统通知”两个关闭语义。（已完成，见 M3-4）
 7. 前端拆分 `NotificationCard.vue`、`useCardSize.js`、`theme.css`，并显示时间戳。（已完成，见 M3-5）
-8. 覆盖 12.3 的真机矩阵。（未覆盖，待办）
+8. 设置窗口：基础开关、立即生效、关闭窗口时写盘。（已完成，见 M3-6）
+9. 覆盖 12.3 的真机矩阵。（未覆盖，待办）
 
 ---
 

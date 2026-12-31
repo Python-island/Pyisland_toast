@@ -17,6 +17,13 @@
   --action-border: rgba(47, 111, 237, 0.22);
   --action-hover-color: #1d4fd0;
   --action-hover-bg: rgba(47, 111, 237, 0.16);
+
+  /* 设置页：页面底色、分组底色、分隔线和开关轨道。 */
+  --page-bg: #f3f4f7;
+  --row-bg: #ffffff;
+  --divider: rgba(15, 23, 42, 0.08);
+  --switch-off: rgba(15, 23, 42, 0.24);
+  --switch-thumb: #ffffff;
 }
 
 @media (prefers-color-scheme: dark) {
@@ -36,6 +43,12 @@
     --action-border: rgba(110, 168, 254, 0.28);
     --action-hover-color: #cfe1ff;
     --action-hover-bg: rgba(110, 168, 254, 0.24);
+
+    --page-bg: #17181c;
+    --row-bg: #1f2127;
+    --divider: rgba(255, 255, 255, 0.08);
+    --switch-off: rgba(255, 255, 255, 0.3);
+    --switch-thumb: #ffffff;
   }
 }
 
