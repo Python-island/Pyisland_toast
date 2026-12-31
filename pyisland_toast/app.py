@@ -18,6 +18,10 @@ M3-3 起读取本地 JSON 配置（``%APPDATA%\\PyislandToast\\config.json``）�
 M3-4 起卡片右侧有两个按钮：``×`` 只隐藏横幅，``🗑`` 隐藏横幅并请求把这条通知
 从通知中心删除；删除结果只打印 ``[remove] native_id=…``，不记录标题和正文。
 
+M3-6 起托盘里有“设置…”：设置窗口（QWebEngine + Vue）可以改总开关、免打扰、
+隐私模式和显示屏幕。改动立即生效，关闭窗口时才一次性写回配置文件；
+``--settings`` 可以在启动后直接打开设置窗口。
+
 真实源（``winrt``）启动后会在通知基线建立时发一条“Pytoast正在运行”，
 并确认自己的通知源能读回它（启动自检）；``--no-startup-toast`` 可关闭。
 """
@@ -38,8 +42,16 @@ from .notifications.fake_source import FakeNotificationSource
 from .notifications.models import AppInfo, NotificationItem
 from .notifications.winrt_source import WinRTNotificationSource
 from .notify_policy import NotifyPolicy
+from .settings_controller import (
+    SETTING_DISPLAY_SCREEN,
+    SETTING_DO_NOT_DISTURB,
+    SETTING_ENABLED,
+    SETTING_PRIVACY_MODE,
+    SettingsController,
+)
 from .startup_check import StartupSelfCheck
 from .tray import TrayController
+from .windows.settings_window import SettingsWindow
 from .windows.toast_manager import ToastManager
 from .windows.toast_window import ANCHOR_TOP_RIGHT, ToastWindow
 from .windows.webengine_profile import destroy_object, release_profile
@@ -110,6 +122,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--debug-bounds",
         action="store_true",
         help="在页面边缘显示调试边框，用于观察实际窗口尺寸。",
+    )
+    parser.add_argument(
+        "--settings",
+        action="store_true",
+        help="启动后直接打开设置窗口（调试用）。",
     )
     parser.add_argument(
         "--interval",
@@ -305,8 +322,12 @@ def run_live(
     # 免打扰和临时静默要写回配置文件；应用配置期间不重复写。
     applying = {"busy": False}
 
+    # 设置窗口打开期间可能连续改好几项：改动立即生效，但写盘推迟到窗口关闭。
+    settings_holder: dict[str, SettingsController] = {}
+
     def persist() -> None:
-        if applying["busy"]:
+        controller = settings_holder.get("controller")
+        if applying["busy"] or (controller is not None and controller.deferring):
             return
         sync_config_from_policy(config, policy)
         try:
@@ -330,6 +351,61 @@ def run_live(
         config = new_config
         print(f"[config] 已重新加载配置：{config_file}")
         print(f"[config] {describe(config)}")
+
+    # 设置窗口：改动立即作用到策略和窗口管理器，窗口关闭时一次性写盘。
+    settings_controller = SettingsController(
+        config_provider=lambda: config,
+        policy=policy,
+        manager=manager,
+        screen_state=screen_state,
+        persist=persist,
+    )
+    settings_holder["controller"] = settings_controller
+    settings_controller.dirtyChanged.connect(
+        lambda dirty: print(
+            "[settings] "
+            + ("有改动未写盘，关闭窗口时保存" if dirty else "改动已写盘")
+        )
+    )
+
+    settings_state: dict[str, SettingsWindow | None] = {"window": None}
+
+    def apply_setting(name: str, value) -> None:
+        settings_controller.apply(name, value)
+        print(f"[settings] {name} -> {value}")
+
+    def push_settings_config() -> None:
+        window = settings_state["window"]
+        if window is not None:
+            window.bridge.configLoaded.emit(settings_controller.config_json())
+
+    def open_settings() -> None:
+        window = settings_state["window"]
+        if window is None:
+            window = SettingsWindow(dev=args.dev)
+            settings_state["window"] = window
+            bridge = window.bridge
+            bridge.frontendReady.connect(lambda: print("[settings] 前端已就绪"))
+            bridge.frontendReady.connect(push_settings_config)
+            bridge.enabledChanged.connect(
+                lambda value: apply_setting(SETTING_ENABLED, value)
+            )
+            bridge.doNotDisturbChanged.connect(
+                lambda value: apply_setting(SETTING_DO_NOT_DISTURB, value)
+            )
+            bridge.privacyModeChanged.connect(
+                lambda value: apply_setting(SETTING_PRIVACY_MODE, value)
+            )
+            bridge.displayScreenChanged.connect(
+                lambda value: apply_setting(SETTING_DISPLAY_SCREEN, value)
+            )
+            bridge.closeRequested.connect(window.close)
+            window.opened.connect(push_settings_config)
+            window.closed.connect(settings_controller.flush)
+        window.open()
+
+    # 退出时设置窗口还开着：把还没写盘的改动补上。
+    app.aboutToQuit.connect(settings_controller.flush)
 
     policy.doNotDisturbChanged.connect(lambda _enabled: persist())
     policy.muteChanged.connect(lambda _key, _muted: persist())
@@ -419,6 +495,7 @@ def run_live(
         tray.doNotDisturbToggled.connect(policy.set_do_not_disturb)
         policy.doNotDisturbChanged.connect(tray.set_do_not_disturb)
         tray.reloadConfigRequested.connect(reload_config)
+        tray.settingsRequested.connect(open_settings)
         if selfcheck is not None:
             selfcheck.passed.connect(
                 lambda _key: tray.show_message("启动自检", "已成功读回启动通知")
@@ -447,12 +524,18 @@ def run_live(
         QTimer.singleShot(int(args.check_seconds * 1000), app.quit)
 
     controller.start()
+    if args.settings:
+        # 等事件循环起来再开窗口，避免窗口创建时 WebEngine 还没初始化完。
+        QTimer.singleShot(400, open_settings)
     try:
         return app.exec()
     finally:
         controller.stop()
         # 先销毁窗口（连带 page），再由 main 释放共享 profile。
         manager.shutdown()
+        window = settings_state["window"]
+        if window is not None:
+            window.shutdown()
 
 
 def main(argv: list[str] | None = None) -> int:

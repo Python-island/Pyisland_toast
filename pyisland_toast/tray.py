@@ -1,4 +1,4 @@
-"""系统托盘：暂停/继续监听、免打扰、权限状态、打开通知设置、重新加载配置、退出。
+"""系统托盘：暂停/继续监听、免打扰、设置窗口、权限状态、打开通知设置、重新加载配置、退出。
 
 图标优先用 ``frontend/public/img`` 里的真实图标文件，找不到时才用代码绘制。
 """
@@ -111,6 +111,8 @@ class TrayController(QObject):
     checkAccessRequested = Signal()
     openSettingsRequested = Signal()
     quitRequested = Signal()
+    #: 用户在托盘里点了“设置…”。
+    settingsRequested = Signal()
     #: 用户在托盘里勾选/取消“免打扰”，参数为是否开启。
     doNotDisturbToggled = Signal(bool)
     #: 用户在托盘里点了“重新加载配置”。
@@ -143,6 +145,13 @@ class TrayController(QObject):
             lambda checked: self.doNotDisturbToggled.emit(bool(checked))
         )
         self._menu.addAction(self._dnd_action)
+
+        self._preferences_action = QAction("设置…", self._menu)
+        self._preferences_action.setToolTip("打开设置窗口：总开关、免打扰、隐私模式、显示屏幕")
+        self._preferences_action.triggered.connect(
+            lambda: self.settingsRequested.emit()
+        )
+        self._menu.addAction(self._preferences_action)
 
         self._check_action = QAction("检查通知权限", self._menu)
         self._check_action.triggered.connect(
@@ -195,6 +204,10 @@ class TrayController(QObject):
     @property
     def reload_action_text(self) -> str:
         return self._reload_action.text()
+
+    @property
+    def settings_action_text(self) -> str:
+        return self._preferences_action.text()
 
     # ---- 界面更新 ----
 

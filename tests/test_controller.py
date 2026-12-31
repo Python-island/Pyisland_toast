@@ -351,6 +351,15 @@ class TrayControllerTests(unittest.TestCase):
         self.assertEqual(events, ["reload"])
         self.assertEqual(self.tray.reload_action_text, "重新加载配置")
 
+    def test_settings_action_emits(self) -> None:
+        events: list[str] = []
+        self.tray.settingsRequested.connect(lambda: events.append("settings"))
+
+        self.tray._preferences_action.trigger()
+
+        self.assertEqual(events, ["settings"])
+        self.assertEqual(self.tray.settings_action_text, "设置…")
+
 
 if __name__ == "__main__":
     unittest.main()
